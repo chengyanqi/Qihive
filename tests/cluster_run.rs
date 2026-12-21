@@ -1,24 +1,28 @@
-//! M1.1 单 Worker 调度闭环集成测试：
-//! 真实 git 仓库 + 真实 worktree/RunStore/EventBus + 脚本化 mock Provider。
-//! 覆盖单任务完整流程、依赖链基线、失败下游跳过、依赖合并冲突与 Planner 观察者持久化。
+//! M1.1 / M1.2 调度闭环集成测试：
+//! 真实 git 仓库 + 真实 worktree/RunStore/EventBus + 脚本化/门控 mock Provider。
+//! 覆盖单任务与依赖链、多 Worker 并发上限、写范围串行化、失败重试、鉴权失败、
+//! 预算 70%/90%/100%、墙钟超时与 Planner 观察者持久化/预算记账。
 
 use std::collections::VecDeque;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
+use futures_util::StreamExt;
 use qihive::cluster::{
-    shared_bus, BusPlannerObserver, ClusterEvent, DagScheduler, GitWorktreeManager, LlmPlanner,
-    Plan, PlanInput, PlanMetadata, Planner, PlannerFallback, PlannerOptions, RunMeta, RunSnapshot,
-    RunStatus, RunStore, SequencedClusterEvent, SharedRunStore, Task, TaskStatus, WorkerEngine,
-    WorktreeManager,
+    shared_bus, BudgetLedger, BusPlannerObserver, ClusterEvent, DagScheduler, GitWorktreeManager,
+    LlmPlanner, Plan, PlanInput, PlanMetadata, Planner, PlannerFallback, PlannerOptions, RunBudget,
+    RunMeta, RunSnapshot, RunStatus, RunStore, SequencedClusterEvent, SharedRunStore, Task,
+    TaskStatus, WorkerEngine, WorktreeManager,
 };
 use qihive::provider::{ChatRequest, Provider, ProviderKind, ProviderStream, StreamEvent};
 use qihive::tools::ToolRegistry;
 use qihive::util::format_utc;
 use serde_json::{json, Value};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Default)]
@@ -165,8 +169,8 @@ struct Harness {
     scheduler: DagScheduler,
     run: RunMeta,
     store: SharedRunStore,
+    ledger: Arc<BudgetLedger>,
     receiver: broadcast::Receiver<Arc<SequencedClusterEvent>>,
-    provider: Arc<ScriptedProvider>,
 }
 
 fn build_harness(
@@ -175,8 +179,33 @@ fn build_harness(
     head: &str,
     run_id: &str,
     plan: &Plan,
-    provider: Arc<ScriptedProvider>,
+    provider: Arc<dyn Provider>,
     keep_worktrees: bool,
+) -> Harness {
+    build_harness_with(
+        repo,
+        home,
+        head,
+        run_id,
+        plan,
+        provider,
+        keep_worktrees,
+        1,
+        RunBudget::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_harness_with(
+    repo: &Path,
+    home: &Path,
+    head: &str,
+    run_id: &str,
+    plan: &Plan,
+    provider: Arc<dyn Provider>,
+    keep_worktrees: bool,
+    agents: u32,
+    budget: RunBudget,
 ) -> Harness {
     let now = format_utc(0);
     let run = RunMeta {
@@ -188,8 +217,8 @@ fn build_harness(
         working_tree_dirty: false,
         provider: "openai".to_string(),
         model: "mock-worker".to_string(),
-        agents: 1,
-        max_attempts: 3,
+        agents,
+        max_attempts: budget.max_attempts,
         created_at: now.clone(),
         updated_at: now,
     };
@@ -199,6 +228,7 @@ fn build_harness(
     lock_store(&store).save_plan(plan).unwrap();
     let bus = shared_bus(store.clone());
     let receiver = bus.subscribe();
+    let ledger = Arc::new(BudgetLedger::new(budget.clone()));
     let worker = WorkerEngine::new(
         provider.clone(),
         Arc::new(ToolRegistry::coding_default()),
@@ -207,23 +237,25 @@ fn build_harness(
         "mock-worker",
         "你是测试 Worker，请在独立 worktree 内完成子任务。",
         8,
-        100_000,
+        budget.max_tokens_per_task,
         1024,
-    );
+    )
+    .with_budget(ledger.clone());
     let worktrees: Arc<dyn WorktreeManager> = Arc::new(GitWorktreeManager::new(home));
     let scheduler = DagScheduler::new(
         worker,
         worktrees,
         store.clone(),
         bus.clone(),
+        ledger.clone(),
         keep_worktrees,
     );
     Harness {
         scheduler,
         run,
         store,
+        ledger,
         receiver,
-        provider,
     }
 }
 
@@ -283,7 +315,7 @@ async fn test_scheduler_single_task_full_flow_and_artifacts() {
         &head,
         "run-single-1",
         &plan,
-        provider,
+        provider.clone(),
         false,
     );
     let summary = harness
@@ -306,11 +338,11 @@ async fn test_scheduler_single_task_full_flow_and_artifacts() {
     let verification = t1.verification.as_ref().expect("应写入简化校验结果");
     assert!(verification.passed);
     assert!(verification.degraded);
-    assert_eq!(verification.verifier, "m1.1-diff-only");
+    assert_eq!(verification.verifier, "m1.2-diff-only");
     assert!(verification.commit_sha.as_deref().is_some());
     assert!(verification.diff_sha256.as_deref().is_some());
     assert!(t1.error.is_none());
-    assert_eq!(harness.provider.request_count(), 2);
+    assert_eq!(provider.request_count(), 2);
 
     // 主工作区完全不受影响，分支与提交存在
     assert!(!repo.join("result.txt").exists());
@@ -479,7 +511,7 @@ async fn test_scheduler_sequential_dependency_uses_dependency_baseline() {
         &head,
         "run-chain-1",
         &plan,
-        provider,
+        provider.clone(),
         false,
     );
     let summary = harness
@@ -548,7 +580,7 @@ async fn test_scheduler_sequential_dependency_uses_dependency_baseline() {
         })
         .expect("t1 应完成校验");
     assert!(t2_ready_seq > t1_done_seq, "依赖任务应在上游完成后才就绪");
-    assert_eq!(harness.provider.request_count(), 4);
+    assert_eq!(provider.request_count(), 4);
 }
 
 #[tokio::test]
@@ -556,8 +588,10 @@ async fn test_scheduler_failure_skips_downstream_and_keeps_failed_worktree() {
     let (repo_dir, head) = setup_repo();
     let repo = repo_dir.path();
     let home = tempfile::tempdir().unwrap();
+    let mut failing = task("t1", "会失败的任务", &[]);
+    failing.max_attempts = Some(1);
     let plan = plan_with(vec![
-        task("t1", "会失败的任务", &[]),
+        failing,
         task("t2", "依赖失败任务", &["t1"]),
         task("t3", "独立任务", &[]),
     ]);
@@ -580,7 +614,7 @@ async fn test_scheduler_failure_skips_downstream_and_keeps_failed_worktree() {
         &head,
         "run-fail-1",
         &plan,
-        provider,
+        provider.clone(),
         false,
     );
     let summary = harness
@@ -615,7 +649,7 @@ async fn test_scheduler_failure_skips_downstream_and_keeps_failed_worktree() {
     assert!(branch_exists(repo, "qihive/run-fail-1/t1"));
     assert!(!branch_exists(repo, "qihive/run-fail-1/t2"));
     // t2 被跳过，不应调用模型（t1 1 次 + t3 2 次）
-    assert_eq!(harness.provider.request_count(), 3);
+    assert_eq!(provider.request_count(), 3);
     let report = fs::read_to_string(harness.store.lock().unwrap().report_path()).unwrap();
     assert!(report.contains("部分完成"));
     assert!(report.contains("worker_error"));
@@ -664,7 +698,7 @@ async fn test_scheduler_dependency_merge_conflict_fails_task() {
         &head,
         "run-conflict-1",
         &plan,
-        provider,
+        provider.clone(),
         false,
     );
     let summary = harness
@@ -699,7 +733,7 @@ async fn test_scheduler_dependency_merge_conflict_fails_task() {
         fs::read_to_string(repo.join("README.md")).unwrap(),
         "# Demo\n原始内容\n"
     );
-    assert_eq!(harness.provider.request_count(), 4);
+    assert_eq!(provider.request_count(), 4);
 }
 
 #[tokio::test]
@@ -903,4 +937,927 @@ async fn test_planner_observer_emits_fallback_event_and_raw_attempts() {
     assert!(events
         .iter()
         .any(|event| matches!(&event.event, ClusterEvent::PlanFallback { reason, plan } if reason.contains("降级为单任务") && plan.metadata.degraded)));
+}
+
+// ---------------------------------------------------------------------------
+// M1.2 并发调度、写范围串行化、失败重试、鉴权失败、预算与墙钟
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct GateState {
+    active: Arc<AtomicUsize>,
+    max_active: Arc<AtomicUsize>,
+    started: Arc<AtomicUsize>,
+    notify: Arc<Notify>,
+    release: Arc<Semaphore>,
+}
+
+impl GateState {
+    fn new() -> Self {
+        Self {
+            active: Arc::new(AtomicUsize::new(0)),
+            max_active: Arc::new(AtomicUsize::new(0)),
+            started: Arc::new(AtomicUsize::new(0)),
+            notify: Arc::new(Notify::new()),
+            release: Arc::new(Semaphore::new(0)),
+        }
+    }
+
+    fn started_count(&self) -> usize {
+        self.started.load(Ordering::SeqCst)
+    }
+
+    fn max_active(&self) -> usize {
+        self.max_active.load(Ordering::SeqCst)
+    }
+
+    fn release(&self, permits: usize) {
+        self.release.add_permits(permits);
+    }
+
+    async fn wait_started(&self, target: usize) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if self.started_count() >= target {
+                return;
+            }
+            let notified = self.notify.notified();
+            if self.started_count() >= target {
+                return;
+            }
+            tokio::time::timeout_at(deadline, notified)
+                .await
+                .expect("等待 Worker 启动超时");
+        }
+    }
+}
+
+struct GateProvider {
+    state: GateState,
+}
+
+impl GateProvider {
+    fn new(state: GateState) -> Self {
+        Self { state }
+    }
+}
+
+impl Provider for GateProvider {
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::OpenAi
+    }
+
+    fn model(&self) -> &str {
+        "gate-worker"
+    }
+
+    fn stream_chat(&self, _request: ChatRequest) -> ProviderStream {
+        let state = self.state.clone();
+        let current = state.active.fetch_add(1, Ordering::SeqCst) + 1;
+        state.max_active.fetch_max(current, Ordering::SeqCst);
+        state.started.fetch_add(1, Ordering::SeqCst);
+        state.notify.notify_waiters();
+        let first = async move { StreamEvent::TextDelta("gate-ready".to_string()) };
+        let finish = async move {
+            let permit = state.release.acquire().await.expect("信号量不应关闭");
+            permit.forget();
+            state.active.fetch_sub(1, Ordering::SeqCst);
+            done("stop")
+        };
+        Box::pin(futures_util::stream::once(first).chain(futures_util::stream::once(finish)))
+    }
+}
+
+fn idle_task(id: &str, title: &str, deps: &[&str], scope: &[&str]) -> Task {
+    let mut task = task(id, title, deps);
+    task.write_scope = scope.iter().map(|item| item.to_string()).collect();
+    task
+}
+
+#[tokio::test]
+async fn test_scheduler_concurrency_limit_and_dependency_readiness() {
+    let (repo_dir, head) = setup_repo();
+    let repo = repo_dir.path();
+    let home = tempfile::tempdir().unwrap();
+    let plan = plan_with(vec![
+        idle_task("a", "任务 A", &[], &[]),
+        idle_task("b", "任务 B", &[], &[]),
+        idle_task("c", "任务 C", &[], &[]),
+        idle_task("d", "任务 D（依赖 A、B）", &["a", "b"], &[]),
+    ]);
+    let state = GateState::new();
+    let provider = Arc::new(GateProvider::new(state.clone()));
+    let budget = RunBudget {
+        max_agents: 2,
+        max_total_tokens: 1_000_000,
+        max_tokens_per_task: 100_000,
+        max_wall_secs: 30,
+        max_task_secs: 30,
+        ..RunBudget::default()
+    };
+    let harness = build_harness_with(
+        repo,
+        home.path(),
+        &head,
+        "run-concurrent-1",
+        &plan,
+        provider,
+        false,
+        2,
+        budget,
+    );
+    let Harness {
+        scheduler,
+        run,
+        store,
+        ..
+    } = harness;
+    let run_handle =
+        tokio::spawn(async move { scheduler.run(run, plan, CancellationToken::new()).await });
+
+    state.wait_started(2).await;
+    assert_eq!(state.started_count(), 2, "仅应有 2 个任务进入 Worker");
+    assert_eq!(state.max_active(), 2);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(state.started_count(), 2, "并发槽位满时不应派发第三个任务");
+
+    state.release(2);
+    state.wait_started(4).await;
+    assert_eq!(state.max_active(), 2, "并发数绝不能超过 --agents 2");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(state.max_active() <= 2);
+    state.release(2);
+
+    let summary = run_handle.await.unwrap().unwrap();
+    assert_eq!(summary.status, RunStatus::Completed);
+    assert_eq!(summary.tasks.len(), 4);
+    assert!(summary
+        .tasks
+        .iter()
+        .all(|task| task.status == TaskStatus::Completed));
+    assert_eq!(state.max_active(), 2);
+
+    let events = lock_store(&store).read_events().unwrap();
+    let seq_of = |predicate: &dyn Fn(&ClusterEvent) -> bool| -> u64 {
+        events
+            .iter()
+            .find(|event| predicate(&event.event))
+            .map(|event| event.seq)
+            .expect("应存在匹配事件")
+    };
+    let d_start = seq_of(
+        &|event| matches!(event, ClusterEvent::WorkerStarted { task_id, .. } if task_id == "d"),
+    );
+    let a_done = seq_of(
+        &|event| matches!(event, ClusterEvent::VerificationFinished { task_id, result, .. } if task_id == "a" && result.passed),
+    );
+    let b_done = seq_of(
+        &|event| matches!(event, ClusterEvent::VerificationFinished { task_id, result, .. } if task_id == "b" && result.passed),
+    );
+    assert!(
+        d_start > a_done && d_start > b_done,
+        "下游任务必须等待全部依赖完成"
+    );
+    assert!(branch_exists(repo, "qihive/run-concurrent-1/a"));
+    assert!(branch_exists(repo, "qihive/run-concurrent-1/d"));
+    assert!(!home
+        .path()
+        .join("worktrees")
+        .join("run-concurrent-1")
+        .join("a")
+        .exists());
+}
+
+#[tokio::test]
+async fn test_scheduler_serializes_overlapping_write_scope() {
+    let (repo_dir, head) = setup_repo();
+    let repo = repo_dir.path();
+    let home = tempfile::tempdir().unwrap();
+    let plan = plan_with(vec![
+        idle_task("a", "修改共享范围 A", &[], &["src/shared"]),
+        idle_task("b", "修改共享范围 B", &[], &["src/shared/module.rs"]),
+    ]);
+    let state = GateState::new();
+    let provider = Arc::new(GateProvider::new(state.clone()));
+    let budget = RunBudget {
+        max_agents: 2,
+        max_total_tokens: 1_000_000,
+        max_tokens_per_task: 100_000,
+        max_wall_secs: 30,
+        max_task_secs: 30,
+        ..RunBudget::default()
+    };
+    let harness = build_harness_with(
+        repo,
+        home.path(),
+        &head,
+        "run-scope-1",
+        &plan,
+        provider,
+        false,
+        2,
+        budget,
+    );
+    let Harness {
+        scheduler,
+        run,
+        store,
+        ..
+    } = harness;
+    let run_handle =
+        tokio::spawn(async move { scheduler.run(run, plan, CancellationToken::new()).await });
+
+    state.wait_started(1).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        state.started_count(),
+        1,
+        "写范围重叠的任务应串行执行，即使有空闲并发槽位"
+    );
+    assert_eq!(state.max_active(), 1);
+    state.release(1);
+    state.wait_started(2).await;
+    state.release(1);
+    let summary = run_handle.await.unwrap().unwrap();
+    assert_eq!(summary.status, RunStatus::Completed);
+    assert_eq!(state.max_active(), 1, "重叠写范围任务的峰值并发应为 1");
+    let events = lock_store(&store).read_events().unwrap();
+    assert!(events.iter().any(|event| matches!(
+        &event.event,
+        ClusterEvent::Error { message, fatal: false, .. } if message.contains("写入范围可能重叠")
+    )));
+}
+
+#[tokio::test]
+async fn test_scheduler_retries_worker_failure_in_same_worktree_and_session() {
+    let (repo_dir, head) = setup_repo();
+    let repo = repo_dir.path();
+    let home = tempfile::tempdir().unwrap();
+    let mut retry_task = task("t1", "失败后重试", &[]);
+    retry_task.max_attempts = Some(3);
+    let plan = plan_with(vec![retry_task]);
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![error_event("模拟 Worker 网络错误")],
+        vec![
+            tool_call(
+                0,
+                "call_1",
+                "write_file",
+                json!({"path": "retry.txt", "content": "attempt2"}),
+            ),
+            done("tool_calls"),
+        ],
+        vec![text("重试完成"), done("stop")],
+    ]));
+    let harness = build_harness(
+        repo,
+        home.path(),
+        &head,
+        "run-retry-1",
+        &plan,
+        provider.clone(),
+        false,
+    );
+    let summary = harness
+        .scheduler
+        .run(harness.run.clone(), plan.clone(), CancellationToken::new())
+        .await
+        .unwrap();
+
+    assert_eq!(summary.status, RunStatus::Completed);
+    let t1 = &summary.tasks[0];
+    assert_eq!(t1.status, TaskStatus::Completed);
+    assert_eq!(t1.attempts, 2);
+    assert!(t1.commit_sha.is_some());
+    assert_eq!(
+        git_ok(repo, &["show", "qihive/run-retry-1/t1:retry.txt"]),
+        "attempt2"
+    );
+    assert_eq!(provider.request_count(), 3, "attempt1 1 次 + attempt2 2 次");
+
+    let events = lock_store(&harness.store).read_events().unwrap();
+    let started: Vec<(u32, String)> = events
+        .iter()
+        .filter_map(|event| match &event.event {
+            ClusterEvent::WorkerStarted {
+                task_id,
+                attempt,
+                session_id,
+                ..
+            } if task_id == "t1" => Some((*attempt, session_id.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(started.len(), 2);
+    assert_eq!(started[0].0, 1);
+    assert_eq!(started[1].0, 2);
+    assert_eq!(started[0].1, started[1].1, "重试应复用同一 Worker 会话");
+    assert!(events.iter().any(|event| matches!(
+        &event.event,
+        ClusterEvent::TaskStatusChanged {
+            task_id,
+            to: TaskStatus::Reworking,
+            attempt: 1,
+            ..
+        } if task_id == "t1"
+    )));
+    assert!(events.iter().any(|event| matches!(
+        &event.event,
+        ClusterEvent::Error {
+            code,
+            fatal: false,
+            ..
+        } if code == "worker_error"
+    )));
+
+    let requests = provider.requests.lock().unwrap();
+    let second_request = &requests[1];
+    let retry_prompt = second_request.messages.last().unwrap();
+    assert!(retry_prompt.content.contains("重试说明"));
+    assert!(retry_prompt.content.contains("模拟 Worker 网络错误"));
+    assert!(
+        second_request.messages.len() >= 2
+            && second_request.messages[0].content.contains("失败后重试"),
+        "应携带第一次尝试的会话历史：{:?}",
+        second_request.messages
+    );
+}
+
+#[tokio::test]
+async fn test_scheduler_auth_error_is_fatal_and_stops_run() {
+    let (repo_dir, head) = setup_repo();
+    let repo = repo_dir.path();
+    let home = tempfile::tempdir().unwrap();
+    let mut first = task("t1", "鉴权失败任务", &[]);
+    first.max_attempts = Some(3);
+    let plan = plan_with(vec![first, task("t2", "下游任务", &["t1"])]);
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![error_event(
+        "OpenAI 兼容接口返回 HTTP 401：鉴权失败：请检查 --api-key",
+    )]]));
+    let harness = build_harness(
+        repo,
+        home.path(),
+        &head,
+        "run-auth-1",
+        &plan,
+        provider.clone(),
+        false,
+    );
+    let summary = harness
+        .scheduler
+        .run(harness.run.clone(), plan, CancellationToken::new())
+        .await
+        .unwrap();
+
+    assert_eq!(summary.status, RunStatus::Failed);
+    assert_eq!(provider.request_count(), 1, "鉴权失败不应重试");
+    let t1 = summary
+        .tasks
+        .iter()
+        .find(|task| task.task_id == "t1")
+        .unwrap();
+    let t2 = summary
+        .tasks
+        .iter()
+        .find(|task| task.task_id == "t2")
+        .unwrap();
+    assert_eq!(t1.status, TaskStatus::Failed);
+    assert_eq!(t1.error.as_ref().unwrap().code, "auth_error");
+    assert_eq!(t2.status, TaskStatus::Skipped);
+    let events = lock_store(&harness.store).read_events().unwrap();
+    assert!(events.iter().any(|event| matches!(
+        &event.event,
+        ClusterEvent::Error {
+            code,
+            fatal: true,
+            ..
+        } if code == "auth_error"
+    )));
+    assert!(events.iter().any(|event| matches!(
+        &event.event,
+        ClusterEvent::RunCancelling { reason } if reason.contains("鉴权失败")
+    )));
+    assert!(home
+        .path()
+        .join("worktrees")
+        .join("run-auth-1")
+        .join("t1")
+        .is_dir());
+    assert!(!branch_exists(repo, "qihive/run-auth-1/t2"));
+}
+
+struct HangingProvider {
+    started: Arc<AtomicUsize>,
+}
+
+impl HangingProvider {
+    fn new() -> Self {
+        Self {
+            started: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+impl Provider for HangingProvider {
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::OpenAi
+    }
+
+    fn model(&self) -> &str {
+        "hanging-worker"
+    }
+
+    fn stream_chat(&self, _request: ChatRequest) -> ProviderStream {
+        self.started.fetch_add(1, Ordering::SeqCst);
+        Box::pin(
+            futures_util::stream::iter(vec![text("挂起中的响应")])
+                .chain(futures_util::stream::pending()),
+        )
+    }
+}
+
+struct FlakyTimeoutProvider {
+    calls: Arc<AtomicUsize>,
+}
+
+impl FlakyTimeoutProvider {
+    fn new() -> Self {
+        Self {
+            calls: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+impl Provider for FlakyTimeoutProvider {
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::OpenAi
+    }
+
+    fn model(&self) -> &str {
+        "flaky-worker"
+    }
+
+    fn stream_chat(&self, _request: ChatRequest) -> ProviderStream {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if call == 1 {
+            Box::pin(
+                futures_util::stream::iter(vec![text("第一次尝试超时")])
+                    .chain(futures_util::stream::pending()),
+            )
+        } else {
+            Box::pin(futures_util::stream::iter(vec![
+                text("第二次尝试成功"),
+                done("stop"),
+            ]))
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_scheduler_run_wall_clock_timeout_cancels_run() {
+    let (repo_dir, head) = setup_repo();
+    let repo = repo_dir.path();
+    let home = tempfile::tempdir().unwrap();
+    let mut only = task("t1", "长任务", &[]);
+    only.max_attempts = Some(3);
+    let plan = plan_with(vec![only]);
+    let provider = Arc::new(HangingProvider::new());
+    let budget = RunBudget {
+        max_agents: 1,
+        max_total_tokens: 1_000_000,
+        max_tokens_per_task: 100_000,
+        max_wall_secs: 1,
+        max_task_secs: 30,
+        max_attempts: 3,
+        ..RunBudget::default()
+    };
+    let harness = build_harness_with(
+        repo,
+        home.path(),
+        &head,
+        "run-wall-1",
+        &plan,
+        provider.clone(),
+        false,
+        1,
+        budget,
+    );
+    let started = Instant::now();
+    let summary = harness
+        .scheduler
+        .run(harness.run.clone(), plan, CancellationToken::new())
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "Run 墙钟超时应及时触发：{elapsed:?}"
+    );
+    assert_eq!(summary.status, RunStatus::BudgetExhausted);
+    assert_eq!(summary.tasks[0].status, TaskStatus::Cancelled);
+    assert_eq!(provider.started.load(Ordering::SeqCst), 1, "取消后不应重试");
+    let events = lock_store(&harness.store).read_events().unwrap();
+    assert!(events.iter().any(|event| matches!(
+        &event.event,
+        ClusterEvent::BudgetExhausted { scope, used, limit } if scope == "run_wall" && *used <= 2 && *limit == 1
+    )));
+    assert!(events.iter().any(|event| matches!(
+        &event.event,
+        ClusterEvent::RunCancelling { reason } if reason.contains("墙钟超时")
+    )));
+    assert_eq!(
+        lock_store(&harness.store).load_run().unwrap().status,
+        RunStatus::BudgetExhausted
+    );
+}
+
+#[tokio::test]
+async fn test_scheduler_task_wall_clock_timeout_retries_then_succeeds() {
+    let (repo_dir, head) = setup_repo();
+    let repo = repo_dir.path();
+    let home = tempfile::tempdir().unwrap();
+    let plan = plan_with(vec![task("t1", "可能超时的任务", &[])]);
+    let provider = Arc::new(FlakyTimeoutProvider::new());
+    let budget = RunBudget {
+        max_agents: 1,
+        max_total_tokens: 1_000_000,
+        max_tokens_per_task: 100_000,
+        max_wall_secs: 30,
+        max_task_secs: 1,
+        max_attempts: 2,
+        ..RunBudget::default()
+    };
+    let harness = build_harness_with(
+        repo,
+        home.path(),
+        &head,
+        "run-task-wall-1",
+        &plan,
+        provider.clone(),
+        false,
+        1,
+        budget,
+    );
+    let started = Instant::now();
+    let summary = harness
+        .scheduler
+        .run(harness.run.clone(), plan, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(6));
+    assert_eq!(summary.status, RunStatus::Completed);
+    let t1 = &summary.tasks[0];
+    assert_eq!(t1.status, TaskStatus::Completed);
+    assert_eq!(t1.attempts, 2);
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+    let events = lock_store(&harness.store).read_events().unwrap();
+    assert!(events.iter().any(|event| matches!(
+        &event.event,
+        ClusterEvent::Error { code, message, fatal: false, .. }
+            if code == "worker_limit" && message.contains("墙钟上限")
+    )));
+    assert!(events.iter().any(|event| matches!(
+        &event.event,
+        ClusterEvent::TaskStatusChanged {
+            to: TaskStatus::Reworking,
+            attempt: 1,
+            ..
+        }
+    )));
+    let started_attempts: Vec<u32> = events
+        .iter()
+        .filter_map(|event| match &event.event {
+            ClusterEvent::WorkerStarted {
+                task_id, attempt, ..
+            } if task_id == "t1" => Some(*attempt),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(started_attempts, vec![1, 2]);
+}
+
+#[tokio::test]
+async fn test_scheduler_run_token_budget_warnings_and_100_percent_cancel() {
+    let (repo_dir, head) = setup_repo();
+    let repo = repo_dir.path();
+    let home = tempfile::tempdir().unwrap();
+    let mut task = task("t1", "预算耗尽任务", &[]);
+    task.max_attempts = Some(1);
+    let plan = plan_with(vec![task]);
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![
+            tool_call(
+                0,
+                "call_a",
+                "write_file",
+                json!({"path": "a.txt", "content": "a"}),
+            ),
+            usage(70, 0),
+            done("tool_calls"),
+        ],
+        vec![
+            tool_call(
+                0,
+                "call_b",
+                "write_file",
+                json!({"path": "b.txt", "content": "b"}),
+            ),
+            usage(20, 0),
+            done("tool_calls"),
+        ],
+        vec![
+            tool_call(
+                0,
+                "call_c",
+                "write_file",
+                json!({"path": "c.txt", "content": "c"}),
+            ),
+            usage(10, 0),
+            done("tool_calls"),
+        ],
+    ]));
+    let budget = RunBudget {
+        max_agents: 1,
+        max_total_tokens: 100,
+        max_tokens_per_task: 1000,
+        max_wall_secs: 30,
+        max_task_secs: 30,
+        max_attempts: 1,
+        ..RunBudget::default()
+    };
+    let harness = build_harness_with(
+        repo,
+        home.path(),
+        &head,
+        "run-budget-1",
+        &plan,
+        provider.clone(),
+        false,
+        1,
+        budget,
+    );
+    let summary = harness
+        .scheduler
+        .run(harness.run.clone(), plan, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(summary.status, RunStatus::BudgetExhausted);
+    assert_eq!(summary.total_tokens, 100);
+    assert_eq!(harness.ledger.run_used(), 100);
+    assert_eq!(summary.tasks[0].status, TaskStatus::Cancelled);
+    assert_eq!(provider.request_count(), 3, "100% 耗尽后应停止继续请求模型");
+    assert!(branch_exists(repo, "qihive/run-budget-1/t1"));
+    assert!(home
+        .path()
+        .join("worktrees")
+        .join("run-budget-1")
+        .join("t1")
+        .is_dir());
+
+    let events = lock_store(&harness.store).read_events().unwrap();
+    let mut warning_ratios: Vec<f32> = events
+        .iter()
+        .filter_map(|event| match &event.event {
+            ClusterEvent::BudgetWarning { scope, ratio, .. } if scope == "run" => Some(*ratio),
+            _ => None,
+        })
+        .collect();
+    warning_ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    assert_eq!(warning_ratios.len(), 2, "应分别发出 70% 与 90% 告警");
+    assert!((warning_ratios[0] - 0.7).abs() < 0.001);
+    assert!((warning_ratios[1] - 0.9).abs() < 0.001);
+    assert!(events.iter().any(|event| matches!(
+        &event.event,
+        ClusterEvent::BudgetExhausted { scope, used: 100, limit: 100 } if scope == "run"
+    )));
+    assert!(events.iter().any(|event| matches!(
+        &event.event,
+        ClusterEvent::BudgetUpdated {
+            spent_total_tokens: 100,
+            limit_total_tokens: 100,
+            ..
+        }
+    )));
+    assert!(events.iter().any(|event| matches!(
+        &event.event,
+        ClusterEvent::RunCancelling { reason } if reason.contains("预算耗尽")
+    )));
+    // 第 3 轮的工具调用应因取消被跳过，不写入 c.txt
+    let branch = "qihive/run-budget-1/t1";
+    assert_eq!(git_ok(repo, &["show", &format!("{branch}:a.txt")]), "a");
+    assert_eq!(git_ok(repo, &["show", &format!("{branch}:b.txt")]), "b");
+    assert!(!git(repo, &["show", &format!("{branch}:c.txt")])
+        .status
+        .success());
+}
+
+#[tokio::test]
+async fn test_scheduler_soft_budget_pause_at_90_percent_stops_dispatch() {
+    let (repo_dir, head) = setup_repo();
+    let repo = repo_dir.path();
+    let home = tempfile::tempdir().unwrap();
+    let plan = plan_with(vec![
+        task("t1", "消耗预算任务", &[]),
+        task("t2", "等待派发任务", &[]),
+    ]);
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![
+        text("t1 完成"),
+        usage(90, 2),
+        done("stop"),
+    ]]));
+    let budget = RunBudget {
+        max_agents: 1,
+        max_total_tokens: 100,
+        max_tokens_per_task: 1000,
+        max_wall_secs: 30,
+        max_task_secs: 30,
+        max_attempts: 1,
+        ..RunBudget::default()
+    };
+    let harness = build_harness_with(
+        repo,
+        home.path(),
+        &head,
+        "run-soft-1",
+        &plan,
+        provider.clone(),
+        false,
+        1,
+        budget,
+    );
+    let summary = harness
+        .scheduler
+        .run(harness.run.clone(), plan, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(summary.status, RunStatus::BudgetExhausted);
+    assert_eq!(summary.total_tokens, 92);
+    assert_eq!(provider.request_count(), 1, "达到 90% 后不应再派发新任务");
+    let t1 = summary
+        .tasks
+        .iter()
+        .find(|task| task.task_id == "t1")
+        .unwrap();
+    let t2 = summary
+        .tasks
+        .iter()
+        .find(|task| task.task_id == "t2")
+        .unwrap();
+    assert_eq!(t1.status, TaskStatus::Completed);
+    assert_eq!(t2.status, TaskStatus::Cancelled);
+    assert!(t2.branch.is_none());
+    let events = lock_store(&harness.store).read_events().unwrap();
+    assert!(events.iter().any(|event| matches!(
+        &event.event,
+        ClusterEvent::BudgetWarning { scope, ratio, .. }
+            if scope == "run" && *ratio >= 0.9 && *ratio < 1.0
+    )));
+    assert!(events.iter().any(|event| matches!(
+        &event.event,
+        ClusterEvent::RunCancelling { reason } if reason.contains("90%")
+    )));
+    assert_eq!(
+        lock_store(&harness.store).load_run().unwrap().status,
+        RunStatus::BudgetExhausted
+    );
+}
+
+#[tokio::test]
+async fn test_scheduler_task_token_budget_exhaustion_fails_task_without_retry() {
+    let (repo_dir, head) = setup_repo();
+    let repo = repo_dir.path();
+    let home = tempfile::tempdir().unwrap();
+    let plan = plan_with(vec![task("t1", "单任务预算耗尽", &[])]);
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![
+        tool_call(
+            0,
+            "call_1",
+            "write_file",
+            json!({"path": "x.txt", "content": "x"}),
+        ),
+        usage(30, 25),
+        done("tool_calls"),
+    ]]));
+    let budget = RunBudget {
+        max_agents: 1,
+        max_total_tokens: 1000,
+        max_tokens_per_task: 50,
+        max_wall_secs: 30,
+        max_task_secs: 30,
+        max_attempts: 3,
+        ..RunBudget::default()
+    };
+    let harness = build_harness_with(
+        repo,
+        home.path(),
+        &head,
+        "run-task-budget-1",
+        &plan,
+        provider.clone(),
+        false,
+        1,
+        budget,
+    );
+    let summary = harness
+        .scheduler
+        .run(harness.run.clone(), plan, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(summary.status, RunStatus::Failed);
+    let t1 = &summary.tasks[0];
+    assert_eq!(t1.status, TaskStatus::Failed);
+    assert_eq!(t1.attempts, 1, "单任务预算跨尝试共享，耗尽后不再重试");
+    let error = t1.error.as_ref().unwrap();
+    assert_eq!(error.code, "worker_limit");
+    assert!(
+        error.message.contains("任务 token 预算耗尽"),
+        "{}",
+        error.message
+    );
+    assert_eq!(provider.request_count(), 1);
+    assert_eq!(harness.ledger.task_used("t1"), 55);
+    assert_eq!(harness.ledger.run_used(), 55);
+    assert!(!harness.ledger.is_run_exhausted());
+    assert!(harness.ledger.is_task_exhausted("t1"));
+    let events = lock_store(&harness.store).read_events().unwrap();
+    assert!(events.iter().any(|event| matches!(
+        &event.event,
+        ClusterEvent::BudgetExhausted { scope, used: 55, limit: 50 } if scope == "task:t1"
+    )));
+    assert!(events.iter().any(|event| matches!(
+        &event.event,
+        ClusterEvent::BudgetWarning { scope, ratio, .. }
+            if scope == "task:t1" && *ratio >= 0.9
+    )));
+    assert!(!events
+        .iter()
+        .any(|event| matches!(&event.event, ClusterEvent::RunCancelling { .. })));
+    // 失败任务保留 worktree（工具调用因取消未执行）
+    assert!(home
+        .path()
+        .join("worktrees")
+        .join("run-task-budget-1")
+        .join("t1")
+        .is_dir());
+    assert!(!branch_exists(repo, "qihive/run-task-budget-1/t1:x.txt"));
+}
+
+#[tokio::test]
+async fn test_planner_observer_records_usage_into_budget_ledger() {
+    let home = tempfile::tempdir().unwrap();
+    let run_id = "run-planner-budget";
+    let meta = RunMeta {
+        run_id: run_id.into(),
+        goal: "实现登录功能".into(),
+        repo_root: home.path().to_string_lossy().into_owned(),
+        base_commit: "0".repeat(40),
+        current_branch: "main".into(),
+        working_tree_dirty: false,
+        provider: "openai".into(),
+        model: "mock-planner".into(),
+        agents: 1,
+        max_attempts: 3,
+        created_at: format_utc(0),
+        updated_at: format_utc(0),
+    };
+    let store = Arc::new(Mutex::new(
+        RunStore::create(home.path(), &RunSnapshot::new(meta)).unwrap(),
+    ));
+    let bus = shared_bus(store.clone());
+    let budget = RunBudget {
+        max_total_tokens: 100,
+        ..RunBudget::default()
+    };
+    let ledger = Arc::new(BudgetLedger::new(budget));
+    let observer =
+        Arc::new(BusPlannerObserver::new(store.clone(), bus.clone()).with_budget(ledger.clone()));
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![
+        StreamEvent::ToolCallComplete {
+            index: 0,
+            id: "call_plan".into(),
+            name: "submit_plan".into(),
+            arguments: valid_plan_value().to_string(),
+        },
+        usage(60, 10),
+        done("stop"),
+    ]]));
+    let planner = LlmPlanner::new(provider, PlannerOptions::default()).with_observer(observer);
+    let plan = planner
+        .plan(&PlanInput::minimal("实现登录功能", 1, 12))
+        .await
+        .unwrap();
+    assert_eq!(plan.tasks.len(), 1);
+    assert_eq!(ledger.planner_used(), 70);
+    assert_eq!(ledger.run_used(), 70);
+    let events = lock_store(&store).read_events().unwrap();
+    assert!(events.iter().any(|event| matches!(
+        &event.event,
+        ClusterEvent::BudgetUpdated { spent_total_tokens: 70, limit_total_tokens: 100, ratio, .. }
+            if (*ratio - 0.7).abs() < 0.001
+    )));
+    assert!(events.iter().any(|event| matches!(
+        &event.event,
+        ClusterEvent::BudgetWarning { scope, ratio, .. }
+            if scope == "run" && (*ratio - 0.7).abs() < 0.001
+    )));
 }

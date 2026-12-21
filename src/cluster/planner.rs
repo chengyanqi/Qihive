@@ -24,7 +24,7 @@ use super::dag::{Dag, DagError, DEFAULT_MAX_DEPTH};
 use super::model::{Plan, PlanMetadata, Task, TaskKind};
 use crate::error::{AppError, AppResult};
 use crate::provider::{
-    ChatMessage, ChatRequest, Provider, StreamEvent, ToolChoice, ToolDefinition,
+    ChatMessage, ChatRequest, Provider, StreamEvent, ToolChoice, ToolDefinition, Usage,
 };
 use crate::util::truncate_chars;
 
@@ -352,13 +352,13 @@ impl VerifyCommandPolicy {
 /// 校验单条校验命令是否满足安全策略。
 ///
 /// 返回 `Ok(())` 表示允许；`Err(reason)` 为中文拒绝原因（调用方通常转为警告并移除该命令）。
-pub fn validate_verify_command(command: &str, policy: &VerifyCommandPolicy) -> Result<(), String> {
+/// 校验命令本身的安全性（非空、不含 shell 控制符、不命中高危程序/危险 git 组合、无 `..` 参数）。
+///
+/// 不检查白名单，可供 `--allow-shell` 模式复用：即使显式放开 Shell，黑名单与 shell 控制符仍然拒绝。
+pub fn validate_command_safety(command: &str) -> Result<(), String> {
     let trimmed = command.trim();
     if trimmed.is_empty() {
         return Err("命令不能为空".to_string());
-    }
-    if trimmed.chars().count() > MAX_VERIFY_COMMAND_CHARS {
-        return Err(format!("命令超过 {MAX_VERIFY_COMMAND_CHARS} 字符上限"));
     }
     if let Some(meta) = trimmed.chars().find(|ch| SHELL_METACHARACTERS.contains(ch)) {
         return Err(format!(
@@ -370,7 +370,18 @@ pub fn validate_verify_command(command: &str, policy: &VerifyCommandPolicy) -> R
     if tokens.is_empty() {
         return Err("命令不能为空".to_string());
     }
-    check_dangerous_tokens(&tokens)?;
+    check_dangerous_tokens(&tokens)
+}
+
+/// 校验单条校验命令是否满足安全策略。
+///
+/// 返回 `Ok(())` 表示允许；`Err(reason)` 为中文拒绝原因（调用方通常转为警告并移除该命令）。
+pub fn validate_verify_command(command: &str, policy: &VerifyCommandPolicy) -> Result<(), String> {
+    let trimmed = command.trim();
+    if trimmed.chars().count() > MAX_VERIFY_COMMAND_CHARS {
+        return Err(format!("命令超过 {MAX_VERIFY_COMMAND_CHARS} 字符上限"));
+    }
+    validate_command_safety(trimmed)?;
     if policy.allow_planner_commands {
         return Ok(());
     }
@@ -559,6 +570,9 @@ pub trait PlannerObserver: Send + Sync {
 
     /// 规划重试耗尽后降级为单任务计划
     fn on_fallback(&self, _reason: &str, _plan: &Plan) {}
+
+    /// 每次 Planner 模型响应返回的 token 用量（用于预算账本）
+    fn on_usage(&self, _attempt: usize, _input_tokens: u64, _output_tokens: u64) {}
 }
 
 // ---------------------------------------------------------------------------
@@ -1969,6 +1983,9 @@ impl LlmPlanner {
             let reply = self
                 .call_with_mode(input, messages, &mut text_mode, &mut tool_choice_note)
                 .await?;
+            if let (Some(observer), Some(usage)) = (&self.observer, reply.usage) {
+                observer.on_usage(attempt, usage.input_tokens, usage.output_tokens);
+            }
             let (raw_output, validation_result) =
                 evaluate_reply(&reply, text_mode, &validation_options);
             if let Some(observer) = &self.observer {
@@ -2252,6 +2269,8 @@ struct ProviderReply {
     text: String,
     /// 选中的工具调用 (name, arguments)
     tool_call: Option<(String, String)>,
+    /// 最后一次用量快照
+    usage: Option<Usage>,
 }
 
 enum ProviderCallError {
@@ -2267,6 +2286,7 @@ async fn call_provider(
     let mut reply = ProviderReply {
         text: String::new(),
         tool_call: None,
+        usage: None,
     };
     while let Some(event) = stream.next().await {
         match event {
@@ -2278,6 +2298,15 @@ async fn call_provider(
                     reply.tool_call = Some((name, arguments));
                 }
             }
+            StreamEvent::Usage {
+                input_tokens,
+                output_tokens,
+            } => {
+                reply.usage = Some(Usage {
+                    input_tokens,
+                    output_tokens,
+                });
+            }
             StreamEvent::Error { message, .. } => {
                 if is_tool_choice_unsupported(&message) {
                     return Err(ProviderCallError::ToolChoiceUnsupported(message));
@@ -2285,7 +2314,7 @@ async fn call_provider(
                 return Err(ProviderCallError::Other(message));
             }
             StreamEvent::Done { .. } => break,
-            StreamEvent::ToolCallDelta { .. } | StreamEvent::Usage { .. } => {}
+            StreamEvent::ToolCallDelta { .. } => {}
         }
     }
     Ok(reply)

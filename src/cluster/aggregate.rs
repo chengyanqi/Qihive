@@ -1,6 +1,6 @@
 //! 运行结果汇总：把任务快照组装为 `RunSummary` 与中文 Markdown 报告。
 //!
-//! M1.1 默认不自动合并到用户分支，报告与补丁用于人工审查。
+//! M1.2 默认不自动合并到用户分支，报告与补丁用于人工审查。
 
 use super::model::{Plan, RunMeta, RunStatus, RunSummary, TaskSnapshot, TaskSummary};
 
@@ -96,14 +96,14 @@ fn render_overview(run: &RunMeta, summary: &RunSummary) -> String {
         run.provider, run.model
     ));
     text.push_str(&format!(
-        "- **Worker 并发**：配置上限 {}（M1.1 为单 Worker 顺序执行）\n",
+        "- **Worker 并发**：配置上限 {}（M1.2 支持多 Worker 并发与写范围冲突串行化）\n",
         run.agents
     ));
     text.push_str(&format!(
         "- **耗时 / 用量**：{} ms，{} 轮模型调用，{} tokens\n",
         summary.duration_ms, summary.total_turns, summary.total_tokens
     ));
-    text.push_str("- **阶段说明**：M1.1 已完成 git worktree 隔离、快照提交与持久化；独立 Verifier、返工与多 Worker 并发属于后续里程碑，本报告中的校验结果仅记录 diff 摘要并标记为 degraded。\n\n");
+    text.push_str("- **阶段说明**：M1.2 已完成多 Worker 并发、依赖基线、预算账本/墙钟控制、失败重试与 Shell 命令策略；独立 Verifier、返工与恢复属于后续里程碑，本报告中的校验结果仅记录 diff 摘要并标记为 degraded。\n\n");
     text
 }
 

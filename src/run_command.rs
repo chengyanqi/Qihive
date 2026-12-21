@@ -1,8 +1,8 @@
-//! `qihive run` 子命令（M1.1）：单 Worker 集群运行闭环。
+//! `qihive run` 子命令（M1.2）：多 Worker 并发集群运行闭环。
 //!
-//! 流程：解析配置 → 收集仓库上下文 → Planner 生成/校验计划（原始输出落盘与修复/回退事件）
-//! → 创建 RunStore 与事件总线 → `DagScheduler` 顺序执行各任务（独立 worktree、快照提交、
-//! diff-only 校验记录、补丁导出、清理策略）→ 输出 RunSummary。
+//! 流程：解析配置与预算 → 收集仓库上下文 → Planner 生成/校验计划（原始输出落盘、修复/回退事件、
+//! Planner 用量记账）→ 创建 RunStore 与事件总线 → `DagScheduler` 并发执行任务（独立 worktree、
+//! 快照提交、失败重试、预算/墙钟控制、diff-only 校验记录、补丁导出、清理策略）→ 输出 RunSummary。
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -12,12 +12,14 @@ use tokio_util::sync::CancellationToken;
 
 use crate::cli::{Cli, RunArgs};
 use crate::cluster::{
-    build_run_summary, collect_plan_input, ensure_no_persist_error, load_and_validate_plan_file,
-    render_report_markdown, shared_bus, BusPlannerObserver, ClusterEvent, ClusterEventBus,
-    DagScheduler, GitWorktreeManager, LlmPlanner, Plan, PlanInput, PlanInputOptions, PlanMetadata,
-    PlanValidationOptions, Planner, PlannerOptions, RunMeta, RunSnapshot, RunStatus, RunStore,
-    RunSummary, SharedRunStore, VerifyCommandPolicy, WorkerEngine, WorktreeManager,
-    MAX_TASKS_LIMIT,
+    build_run_summary, build_worker_shell_policy, build_worker_tool_registry, collect_plan_input,
+    ensure_no_persist_error, load_and_validate_plan_file, render_report_markdown, shared_bus,
+    BudgetLedger, BusPlannerObserver, ClusterEvent, ClusterEventBus, DagScheduler,
+    GitWorktreeManager, LlmPlanner, Plan, PlanInput, PlanInputOptions, PlanMetadata,
+    PlanValidationOptions, Planner, PlannerOptions, RunBudget, RunMeta, RunSnapshot, RunStatus,
+    RunStore, RunSummary, SharedRunStore, VerifyCommandPolicy, WorkerEngine, WorktreeManager,
+    DEFAULT_MAX_TASK_SECS, DEFAULT_MAX_TOKENS_PER_TASK, DEFAULT_MAX_TOTAL_TOKENS,
+    DEFAULT_MAX_WALL_SECS, MAX_TASKS_LIMIT,
 };
 use crate::config::{
     config_file_path, load_file_config, missing_api_key_message, process_env_map, resolve_config,
@@ -28,9 +30,11 @@ use crate::provider::{build_http_client, create_provider};
 use crate::tools::ToolRegistry;
 use crate::util::{format_utc, make_run_id, now_unix};
 
-/// 执行 `qihive run`，返回进程退出码（0 全成功、1 失败、2 部分成功、3 取消、4 计划校验失败）
+/// 执行 `qihive run`，返回进程退出码（0 全成功、1 失败、2 部分成功、3 取消/预算耗尽、4 计划校验失败）
 pub async fn run_run_command(args: &RunArgs, root: &Cli, home: &Path) -> AppResult<i32> {
     validate_run_cli(args)?;
+    let budget = build_run_budget(args)?;
+    let ledger = Arc::new(BudgetLedger::new(budget.clone()));
     let started_at = Instant::now();
     let (config, policy, current_dir) = load_run_settings(args, root, home)?;
     let (preloaded_plan, plan_input) =
@@ -49,7 +53,7 @@ pub async fn run_run_command(args: &RunArgs, root: &Cli, home: &Path) -> AppResu
         &RunSnapshot::new(run_meta.clone()),
     )?));
     let bus = shared_bus(store.clone());
-    emit_run_started(&bus, &run_meta)?;
+    emit_run_started(&bus, &run_meta, budget.max_total_tokens)?;
 
     let plan = match acquire_plan(
         preloaded_plan,
@@ -58,14 +62,20 @@ pub async fn run_run_command(args: &RunArgs, root: &Cli, home: &Path) -> AppResu
         provider.clone(),
         &store,
         &bus,
+        &budget,
+        &ledger,
     )
     .await
     {
         Ok(plan) => plan,
         Err(err) => return handle_plan_failure(err, &run_meta, &store, &bus, started_at),
     };
+    let shell_policy =
+        build_worker_shell_policy(&plan, &plan_input, args.allow_shell, &args.verify_commands);
+    let tools = Arc::new(build_worker_tool_registry(shell_policy, Some(bus.clone())));
     execute_run_and_finalize(
-        args, home, &config, provider, run_meta, plan, store, bus, started_at,
+        args, home, &config, provider, tools, run_meta, plan, store, bus, budget, ledger,
+        started_at,
     )
     .await
 }
@@ -99,14 +109,18 @@ fn build_worker_provider(config: &AppConfig) -> AppResult<Arc<dyn crate::provide
     ))
 }
 
-fn emit_run_started(bus: &Arc<ClusterEventBus>, run_meta: &RunMeta) -> AppResult<()> {
+fn emit_run_started(
+    bus: &Arc<ClusterEventBus>,
+    run_meta: &RunMeta,
+    budget_total_tokens: u64,
+) -> AppResult<()> {
     bus.emit(ClusterEvent::RunStarted {
         run_id: run_meta.run_id.clone(),
         goal: run_meta.goal.clone(),
         repo_root: run_meta.repo_root.clone(),
         base_commit: run_meta.base_commit.clone(),
         agents: run_meta.agents,
-        budget_total_tokens: 0,
+        budget_total_tokens,
     })?;
     Ok(())
 }
@@ -148,29 +162,34 @@ async fn execute_run_and_finalize(
     home: &Path,
     config: &AppConfig,
     provider: Arc<dyn crate::provider::Provider>,
+    tools: Arc<ToolRegistry>,
     run_meta: RunMeta,
     plan: Plan,
     store: SharedRunStore,
     bus: Arc<ClusterEventBus>,
+    budget: RunBudget,
+    ledger: Arc<BudgetLedger>,
     started_at: Instant,
 ) -> AppResult<i32> {
     let worker = WorkerEngine::new(
         provider,
-        Arc::new(ToolRegistry::coding_default()),
+        tools,
         home.to_path_buf(),
         config.provider.label(),
         config.model.clone(),
         config.system_prompt.clone(),
         config.max_turns,
-        config.max_tokens,
+        budget.max_tokens_per_task,
         config.max_output_tokens,
-    );
+    )
+    .with_budget(ledger.clone());
     let worktrees: Arc<dyn WorktreeManager> = Arc::new(GitWorktreeManager::new(home));
     let scheduler = DagScheduler::new(
         worker,
         worktrees,
         store.clone(),
         bus.clone(),
+        ledger,
         args.keep_worktrees,
     );
     let cancel = CancellationToken::new();
@@ -206,9 +225,9 @@ async fn execute_run_and_finalize(
 }
 
 fn validate_run_cli(args: &RunArgs) -> AppResult<()> {
-    if args.agents != 1 {
+    if args.agents == 0 || args.agents > 16 {
         return Err(AppError::msg(format!(
-            "M1.1 仅支持 --agents 1（当前为 {}）；多 Worker 并发将在 M1.2 实现。",
+            "--agents 必须在 1～16 之间，当前为 {}",
             args.agents
         )));
     }
@@ -227,6 +246,27 @@ fn validate_run_cli(args: &RunArgs) -> AppResult<()> {
     Ok(())
 }
 
+fn build_run_budget(args: &RunArgs) -> AppResult<RunBudget> {
+    let mut budget = RunBudget {
+        max_total_tokens: args.max_tokens_total.unwrap_or(DEFAULT_MAX_TOTAL_TOKENS),
+        max_tokens_per_task: args
+            .max_tokens_per_task
+            .unwrap_or(DEFAULT_MAX_TOKENS_PER_TASK),
+        max_wall_secs: args.max_wall_secs.unwrap_or(DEFAULT_MAX_WALL_SECS),
+        max_task_secs: args.max_task_secs.unwrap_or(DEFAULT_MAX_TASK_SECS),
+        max_agents: args.agents,
+        max_attempts: args.max_attempts,
+        ..RunBudget::default()
+    };
+    if let Some(extra) = args.extend_budget {
+        budget.max_total_tokens = budget.max_total_tokens.saturating_add(extra);
+    }
+    budget
+        .validate()
+        .map_err(|reason| AppError::msg(format!("预算参数不合法：{reason}")))?;
+    Ok(budget)
+}
+
 fn merge_run_cli(root: &Cli, args: &RunArgs) -> Cli {
     let mut merged = root.clone();
     merged.provider = args.provider.or(root.provider);
@@ -235,7 +275,6 @@ fn merge_run_cli(root: &Cli, args: &RunArgs) -> Cli {
     merged.api_key = args.api_key.clone().or_else(|| root.api_key.clone());
     merged.cwd = args.cwd.clone().or_else(|| root.cwd.clone());
     merged.max_turns = args.max_turns.or(root.max_turns);
-    merged.max_tokens = args.max_tokens.or(root.max_tokens);
     merged.max_output_tokens = args.max_output_tokens.or(root.max_output_tokens);
     merged.prompt = args.prompt.clone();
     merged.resume = None;
@@ -288,6 +327,7 @@ async fn prepare_plan_input(
     Ok((None, input))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn acquire_plan(
     preloaded: Option<Plan>,
     args: &RunArgs,
@@ -295,6 +335,8 @@ async fn acquire_plan(
     provider: Arc<dyn crate::provider::Provider>,
     store: &SharedRunStore,
     bus: &Arc<ClusterEventBus>,
+    budget: &RunBudget,
+    ledger: &Arc<BudgetLedger>,
 ) -> AppResult<Plan> {
     if let Some(plan) = preloaded {
         bus.emit(ClusterEvent::PlanStarted {
@@ -304,11 +346,13 @@ async fn acquire_plan(
         bus.emit(ClusterEvent::PlanCreated { plan: plan.clone() })?;
         return Ok(plan);
     }
-    let observer = Arc::new(BusPlannerObserver::new(store.clone(), bus.clone()));
+    let observer =
+        Arc::new(BusPlannerObserver::new(store.clone(), bus.clone()).with_budget(ledger.clone()));
     let planner = LlmPlanner::new(
         provider,
         PlannerOptions {
             fallback: args.planner_fallback,
+            max_output_tokens: budget.planner_output_tokens,
             ..PlannerOptions::default()
         },
     )
@@ -473,7 +517,7 @@ fn format_run_output(summary: &RunSummary) -> String {
     if let Some(path) = &summary.patches_dir {
         output.push_str(&format!("- 补丁目录：{path}\n"));
     }
-    output.push_str("\n说明：M1.1 不自动合并到用户分支；校验结果为 diff-only 简化记录（degraded），独立 Verifier 与返工将在 M1.3 实现。\n");
+    output.push_str("\n说明：M1.2 支持多 Worker 并发（--agents N）；不自动合并到用户分支；校验仍为 diff-only 简化记录（degraded），独立 Verifier 与返工将在 M1.3 实现。\n");
     output
 }
 

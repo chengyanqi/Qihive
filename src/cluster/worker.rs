@@ -1,4 +1,4 @@
-//! M1.1 单 Worker 执行器：复用 M0 `SingleAgent` 在独立 worktree 内运行一个子任务。
+//! Worker 执行器：复用 M0 `SingleAgent` 在独立 worktree 内运行一个子任务（M1.2 支持并发与重试）。
 //!
 //! Worker 通过 `WorkerEventSink` 把 M0 的 `AgentEvent` 实时桥接到 `ClusterEventBus`，
 //! 同时复用 M0 `Session` 持久化会话历史；`WorkerStarted` 事件在 Agent 开始前发出，
@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use tokio_util::sync::CancellationToken;
 
+use super::budget::BudgetLedger;
 use super::event::{ClusterEventBus, WorkerEventSink};
 use super::model::{ClusterEvent, Task, WorkerSpec};
 use crate::agent::{Agent, AgentConfig, PermissionMode, SingleAgent};
@@ -30,6 +31,7 @@ pub struct WorkerEngine {
     max_turns: u32,
     max_token_budget: u64,
     max_output_tokens: u32,
+    budget: Option<Arc<BudgetLedger>>,
 }
 
 impl WorkerEngine {
@@ -56,28 +58,41 @@ impl WorkerEngine {
             max_turns,
             max_token_budget,
             max_output_tokens,
+            budget: None,
         }
+    }
+
+    /// 绑定共享预算账本；Worker 的每次模型用量将实时计入账本并触发阈值/取消
+    pub fn with_budget(mut self, budget: Arc<BudgetLedger>) -> Self {
+        self.budget = Some(budget);
+        self
     }
 
     /// 在给定 worktree（`spec.worktree`）内运行一次 Worker 回合，直到模型结束或取消。
     ///
-    /// 说明：M1.1 集群 Worker 使用 `PermissionMode::Auto`（文件工具受 worktree 路径边界约束），
-    /// Shell 命令白名单策略将在后续里程碑补齐。
+    /// 说明：集群 Worker 使用 `PermissionMode::Auto`（文件工具受 worktree 路径边界约束；
+    /// `run_shell` 由 `GuardedShellTool` 命令白名单与黑名单约束）。
     pub async fn run(
         &self,
         task: &Task,
         spec: &WorkerSpec,
         worker_id: &str,
         bus: &Arc<ClusterEventBus>,
-        cancel: CancellationToken,
+        task_cancel: CancellationToken,
+        run_cancel: &CancellationToken,
     ) -> AppResult<WorkerExecution> {
-        let session = Session::create(
-            &self.home_dir,
-            self.provider.kind(),
-            &self.model,
-            &spec.worktree,
-        )
-        .map_err(|err| AppError::msg(format!("创建 Worker 会话失败：{err}")))?;
+        let session = match &spec.session_id {
+            Some(session_id) => Session::open(&self.home_dir, session_id).map_err(|err| {
+                AppError::msg(format!("恢复 Worker 会话失败（{session_id}）：{err}"))
+            })?,
+            None => Session::create(
+                &self.home_dir,
+                self.provider.kind(),
+                &self.model,
+                &spec.worktree,
+            )
+            .map_err(|err| AppError::msg(format!("创建 Worker 会话失败：{err}")))?,
+        };
         let session_id = session.id().to_string();
         bus.emit(ClusterEvent::WorkerStarted {
             task_id: spec.task_id.clone(),
@@ -103,14 +118,21 @@ impl WorkerEngine {
             PermissionMode::Auto,
         )
         .with_session(session);
-        let sink = WorkerEventSink::new(
+        let mut sink = WorkerEventSink::new(
             bus.clone(),
             spec.task_id.clone(),
             worker_id.to_string(),
             spec.attempt,
         );
-        let prompt = build_worker_prompt(task, spec);
-        let outcome = agent.run_turn(&prompt, cancel, &sink).await;
+        if let Some(budget) = &self.budget {
+            sink = sink.with_budget(budget.clone(), task_cancel.clone(), run_cancel.clone());
+        }
+        let prompt = if spec.prompt.trim().is_empty() {
+            build_worker_prompt(task, spec)
+        } else {
+            spec.prompt.clone()
+        };
+        let outcome = agent.run_turn(&prompt, task_cancel, &sink).await;
         Ok(WorkerExecution {
             worker_id: worker_id.to_string(),
             session_id,

@@ -108,8 +108,8 @@ pub struct RunArgs {
     #[arg(long, value_name = "DIR")]
     pub cwd: Option<PathBuf>,
 
-    /// Worker 并发上限（M1.1 仅支持 1，多 Worker 并发将在 M1.2 实现）
-    #[arg(long, default_value_t = 1, value_name = "N")]
+    /// Worker 并发上限（1～16，默认 3）
+    #[arg(long, default_value_t = 3, value_name = "N")]
     pub agents: u32,
 
     /// 计划最多包含的任务数（1～32）
@@ -136,7 +136,7 @@ pub struct RunArgs {
     #[arg(long, value_name = "TEXT")]
     pub plan_hint: Option<String>,
 
-    /// 每任务最大尝试次数（1～4；M1.1 仅执行首次尝试，记录到 RunMeta）
+    /// 每任务最大尝试次数（1～4，含首次；失败/超时后在同一 worktree 重试）
     #[arg(long, default_value_t = 3, value_name = "N")]
     pub max_attempts: u32,
 
@@ -144,9 +144,29 @@ pub struct RunArgs {
     #[arg(long, value_name = "N")]
     pub max_turns: Option<u32>,
 
-    /// 每个 Worker 会话 token 预算（未指定时沿用配置链默认值）
+    /// Run 总 token 预算（输入 + 输出，含 Planner/Worker，默认 1000000）
     #[arg(long, value_name = "TOKENS")]
-    pub max_tokens: Option<u64>,
+    pub max_tokens_total: Option<u64>,
+
+    /// 单任务 token 预算（含该任务所有尝试，默认 200000）
+    #[arg(long, value_name = "TOKENS")]
+    pub max_tokens_per_task: Option<u64>,
+
+    /// Run 墙钟上限（秒，默认 1800）
+    #[arg(long, value_name = "SECS")]
+    pub max_wall_secs: Option<u64>,
+
+    /// 单任务单次尝试墙钟上限（秒，默认 600）
+    #[arg(long, value_name = "SECS")]
+    pub max_task_secs: Option<u64>,
+
+    /// 额外追加 Run token 预算（当前直接加入本次 Run 总预算；为后续 --resume 预留）
+    #[arg(long, value_name = "TOKENS")]
+    pub extend_budget: Option<u64>,
+
+    /// 允许 Worker 执行默认白名单之外的 Shell 命令（仍拒绝危险 git 命令、高危程序与 shell 控制符）
+    #[arg(long)]
+    pub allow_shell: bool,
 
     /// 单次模型回复最大输出 token
     #[arg(long, value_name = "TOKENS")]
@@ -156,7 +176,7 @@ pub struct RunArgs {
     #[arg(long)]
     pub keep_worktrees: bool,
 
-    /// 非交互输出最终报告（M1.1 默认即非交互；保留参数以兼容后续 TUI 默认）
+    /// 非交互输出最终报告（M1.2 默认即非交互；保留参数以兼容后续 TUI 默认）
     #[arg(long)]
     pub print: bool,
 

@@ -288,6 +288,10 @@ fn configure_command(command: &mut Command, root: &Path) {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    // 清洗敏感环境变量，避免 Worker/模型诱导的命令读取 API Key 或 Git 凭据
+    for name in SENSITIVE_ENV_VARS {
+        command.env_remove(name);
+    }
     #[cfg(windows)]
     {
         // CREATE_NO_WINDOW：避免在 TUI 中执行命令时弹出控制台窗口
@@ -299,3 +303,12 @@ fn configure_command(command: &mut Command, root: &Path) {
         let _ = root;
     }
 }
+
+/// 子进程环境中必须剔除的敏感变量
+pub const SENSITIVE_ENV_VARS: &[&str] = &[
+    "QIHIVE_API_KEY",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+];

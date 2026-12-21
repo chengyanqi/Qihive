@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
 
+use super::budget::{BudgetAccounting, BudgetLedger, BudgetScope};
 use super::model::{ClusterEvent, Plan, SequencedClusterEvent, TaskId};
 use super::planner::{PlanError, PlannerObserver};
 use super::store::{RunStore, SharedRunStore};
@@ -110,17 +112,71 @@ fn lock_store(store: &SharedRunStore) -> MutexGuard<'_, RunStore> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// 把某个 Worker 的 M0 `AgentEvent` 包装为 `ClusterEvent::Agent` 并通过事件总线投递
+/// 把预算记账结果转换为待发布事件（BudgetUpdated → BudgetWarning → BudgetExhausted）
+pub fn accounting_events(accounting: &BudgetAccounting) -> Vec<ClusterEvent> {
+    let mut events = Vec::new();
+    events.push(ClusterEvent::BudgetUpdated {
+        spent_total_tokens: accounting.run_used,
+        limit_total_tokens: accounting.run_limit,
+        spent_task_tokens: accounting.task_used,
+        limit_task_tokens: accounting.task_limit,
+        ratio: accounting.ratio,
+    });
+    for warning in &accounting.warnings {
+        events.push(ClusterEvent::BudgetWarning {
+            scope: warning.scope.clone(),
+            used: warning.used,
+            limit: warning.limit,
+            ratio: warning.ratio,
+        });
+    }
+    if let Some(exhausted) = &accounting.exhausted_run {
+        events.push(ClusterEvent::BudgetExhausted {
+            scope: exhausted.scope.clone(),
+            used: exhausted.used,
+            limit: exhausted.limit,
+        });
+    }
+    if let Some(exhausted) = &accounting.exhausted_task {
+        events.push(ClusterEvent::BudgetExhausted {
+            scope: exhausted.scope.clone(),
+            used: exhausted.used,
+            limit: exhausted.limit,
+        });
+    }
+    events
+}
+
+/// 发布预算记账事件（用于需要传播持久化错误的调用点）
+pub fn emit_accounting_events(
+    bus: &ClusterEventBus,
+    accounting: &BudgetAccounting,
+) -> AppResult<()> {
+    for event in accounting_events(accounting) {
+        bus.emit(event)?;
+    }
+    Ok(())
+}
+
+struct WorkerBudgetHook {
+    ledger: Arc<BudgetLedger>,
+    task_cancel: CancellationToken,
+    run_cancel: CancellationToken,
+}
+
+/// 把某个 Worker 的 M0 `AgentEvent` 包装为 `ClusterEvent::Agent` 并通过事件总线投递；
+/// 可选绑定预算账本：每次 `AgentEvent::Usage` 实时记账并触发告警/取消。
 #[derive(Clone)]
 pub struct WorkerEventSink {
     bus: Arc<ClusterEventBus>,
     task_id: TaskId,
     worker_id: String,
     attempt: u32,
+    budget: Option<Arc<WorkerBudgetHook>>,
 }
 
 impl WorkerEventSink {
-    /// 创建 Worker 事件适配器
+    /// 创建 Worker 事件适配器（不绑定预算账本）
     pub fn new(
         bus: Arc<ClusterEventBus>,
         task_id: impl Into<TaskId>,
@@ -132,12 +188,51 @@ impl WorkerEventSink {
             task_id: task_id.into(),
             worker_id: worker_id.into(),
             attempt,
+            budget: None,
         }
+    }
+
+    /// 绑定预算账本：实时记录 Worker 用量，达到阈值/耗尽时取消任务或 Run
+    pub fn with_budget(
+        mut self,
+        ledger: Arc<BudgetLedger>,
+        task_cancel: CancellationToken,
+        run_cancel: CancellationToken,
+    ) -> Self {
+        self.budget = Some(Arc::new(WorkerBudgetHook {
+            ledger,
+            task_cancel,
+            run_cancel,
+        }));
+        self
     }
 }
 
 impl EventSink for WorkerEventSink {
     fn emit(&self, event: AgentEvent) {
+        if let (
+            Some(hook),
+            AgentEvent::Usage {
+                input_tokens,
+                output_tokens,
+                ..
+            },
+        ) = (&self.budget, &event)
+        {
+            let accounting = hook.ledger.record_usage(
+                &BudgetScope::Worker(self.task_id.clone()),
+                *input_tokens,
+                *output_tokens,
+            );
+            for budget_event in accounting_events(&accounting) {
+                let _ = self.bus.emit_best_effort(budget_event);
+            }
+            if accounting.run_exhausted {
+                hook.run_cancel.cancel();
+            } else if accounting.task_exhausted {
+                hook.task_cancel.cancel();
+            }
+        }
         let _ = self.bus.emit_best_effort(ClusterEvent::Agent {
             task_id: self.task_id.clone(),
             worker_id: self.worker_id.clone(),
@@ -147,16 +242,27 @@ impl EventSink for WorkerEventSink {
     }
 }
 
-/// Planner 观察者：持久化每次原始输出并发布修复/回退事件
+/// Planner 观察者：持久化每次原始输出、发布修复/回退事件，并可选记录 Planner token 用量
 pub struct BusPlannerObserver {
     store: SharedRunStore,
     bus: Arc<ClusterEventBus>,
+    budget: Option<Arc<BudgetLedger>>,
 }
 
 impl BusPlannerObserver {
     /// 创建观察者
     pub fn new(store: SharedRunStore, bus: Arc<ClusterEventBus>) -> Self {
-        Self { store, bus }
+        Self {
+            store,
+            bus,
+            budget: None,
+        }
+    }
+
+    /// 绑定预算账本：Planner 用量计入 Run 总预算，并发布预算事件
+    pub fn with_budget(mut self, ledger: Arc<BudgetLedger>) -> Self {
+        self.budget = Some(ledger);
+        self
     }
 }
 
@@ -189,6 +295,16 @@ impl PlannerObserver for BusPlannerObserver {
             reason: reason.to_string(),
             plan: plan.clone(),
         });
+    }
+
+    fn on_usage(&self, _attempt: usize, input_tokens: u64, output_tokens: u64) {
+        let Some(ledger) = &self.budget else {
+            return;
+        };
+        let accounting = ledger.record_usage(&BudgetScope::Planner, input_tokens, output_tokens);
+        for event in accounting_events(&accounting) {
+            let _ = self.bus.emit_best_effort(event);
+        }
     }
 }
 

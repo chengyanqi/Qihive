@@ -369,3 +369,35 @@ async fn test_run_shell_cancel_during_execution() {
     );
     assert!(started.elapsed() < Duration::from_secs(6));
 }
+
+#[tokio::test]
+async fn test_run_shell_strips_sensitive_environment_variables() {
+    let expected_names = [
+        "QIHIVE_API_KEY",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+    ];
+    for name in expected_names {
+        assert!(
+            qihive::tools::shell::SENSITIVE_ENV_VARS.contains(&name),
+            "敏感变量列表应包含 {name}"
+        );
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let ctx = make_ctx(&root);
+    let registry = ToolRegistry::coding_default();
+    let command = if cfg!(windows) {
+        "Write-Output ('key=[' + [Environment]::GetEnvironmentVariable('OPENAI_API_KEY') + ']')"
+    } else {
+        r#"printf 'key=[%s]' "$OPENAI_API_KEY""#
+    };
+    let (content, is_error) = run(&registry, "run_shell", json!({"command": command}), &ctx).await;
+    assert!(!is_error, "命令应成功：{content}");
+    assert!(
+        content.contains("key=[]"),
+        "子进程不应读取到敏感环境变量：{content}"
+    );
+}

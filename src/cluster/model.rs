@@ -606,6 +606,12 @@ pub enum ClusterEvent {
     RunFinished {
         summary: RunSummary,
     },
+    /// 集群 Worker `run_shell` 命令审计（放行与拒绝都会记录）
+    ShellAudit {
+        command: String,
+        allowed: bool,
+        reason: Option<String>,
+    },
     Error {
         scope: String,
         code: String,

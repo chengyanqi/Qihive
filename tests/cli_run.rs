@@ -118,9 +118,10 @@ fn worker_sse(turn: usize) -> Vec<String> {
         let arguments = json!({"path": "result.txt", "content": "hello run"}).to_string();
         vec![
             sse(json!({"choices": [{"delta": {"content": "开始写文件"}}]})),
-            sse(
-                json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {"name": "write_file", "arguments": arguments}}]}, "finish_reason": "tool_calls"}]}),
-            ),
+            sse(json!({"choices": [{"delta": {"tool_calls": [
+                    {"index": 0, "id": "call_1", "type": "function", "function": {"name": "write_file", "arguments": arguments}},
+                    {"index": 1, "id": "call_shell", "type": "function", "function": {"name": "run_shell", "arguments": "{\"command\":\"git push origin main\"}"}}
+                ]}, "finish_reason": "tool_calls"}]})),
             sse(json!({"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 5}})),
             "data: [DONE]\n\n".to_string(),
         ]
@@ -335,6 +336,15 @@ async fn test_cli_run_full_flow_with_plan_file_and_mock_http_provider() {
             ..
         }
     )));
+    assert!(events.iter().any(|e| matches!(
+        &e.event,
+        ClusterEvent::ShellAudit {
+            command,
+            allowed: false,
+            reason,
+        } if command == "git push origin main"
+            && reason.as_deref().unwrap_or_default().contains("git push")
+    )));
     assert!(matches!(
         events.last().map(|e| &e.event),
         Some(ClusterEvent::RunFinished { .. })
@@ -343,6 +353,11 @@ async fn test_cli_run_full_flow_with_plan_file_and_mock_http_provider() {
     // mock 服务器收到的 Worker 请求符合预期
     let requests = captured.lock().unwrap();
     assert_eq!(requests.len(), 2);
+    let second_request_text = requests[1].to_string();
+    assert!(
+        second_request_text.contains("command_denied"),
+        "第二次请求应包含被拒绝的 run_shell 工具结果：{second_request_text}"
+    );
     let first = &requests[0];
     assert_eq!(first["model"], "mock-worker");
     assert_eq!(first["stream"], true);
@@ -366,19 +381,24 @@ async fn test_cli_run_full_flow_with_plan_file_and_mock_http_provider() {
 }
 
 #[test]
-fn test_cli_run_rejects_multiple_agents_until_m12() {
+fn test_cli_run_rejects_invalid_agents() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     fs::create_dir_all(&home).unwrap();
-    let output = Command::new(qihive_bin())
-        .current_dir(dir.path())
-        .env("QIHIVE_HOME", &home)
-        .args(["run", "实现功能", "--agents", "2"])
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("M1.1 仅支持 --agents 1"), "stderr={stderr}");
+    for invalid in ["0", "17"] {
+        let output = Command::new(qihive_bin())
+            .current_dir(dir.path())
+            .env("QIHIVE_HOME", &home)
+            .args(["run", "实现功能", "--agents", invalid])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("--agents 必须在 1～16 之间"),
+            "agents={invalid} stderr={stderr}"
+        );
+    }
 }
 
 #[test]
@@ -411,7 +431,7 @@ fn test_cli_run_invalid_plan_file_exits_four() {
 }
 
 #[test]
-fn test_cli_run_help_lists_m11_options() {
+fn test_cli_run_help_lists_m12_options() {
     let output = Command::new(qihive_bin())
         .args(["run", "--help"])
         .output()
@@ -423,6 +443,12 @@ fn test_cli_run_help_lists_m11_options() {
         "--plan-file",
         "--keep-worktrees",
         "--max-attempts",
+        "--max-tokens-total",
+        "--max-tokens-per-task",
+        "--max-wall-secs",
+        "--max-task-secs",
+        "--allow-shell",
+        "--extend-budget",
         "--json",
     ] {
         assert!(stdout.contains(needle), "run 帮助缺少 {needle}：{stdout}");

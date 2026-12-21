@@ -1,20 +1,24 @@
-//! DAG 调度：M1.0 纯状态机骨架 + M1.1 单 Worker 顺序执行调度器。
+//! DAG 调度：M1.0 纯状态机 + M1.2 多 Worker 并发调度器。
 //!
 //! - `DagSchedule`：维护任务状态迁移、就绪任务计算、并发槽位选择与失败下游传播；
 //! - `DagScheduler`：在 `DagSchedule` 之上接入 `WorkerEngine`（M0 `SingleAgent`）、
-//!   `WorktreeManager`、`ClusterEventBus` 与 `RunStore`，完成 M1.1 单 Worker 闭环。
+//!   `WorktreeManager`、`ClusterEventBus`、`RunStore` 与 `BudgetLedger`，实现多 Worker 并发、
+//!   写范围冲突串行化、依赖调度、失败重试、预算阈值/取消与墙钟超时。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use super::aggregate::{build_run_summary, render_report_markdown};
-use super::dag::{Dag, DagError};
-use super::event::{ensure_no_persist_error, ClusterEventBus};
+use super::budget::{BudgetLedger, PAUSE_DISPATCH_RATIO};
+use super::dag::{scopes_overlap, Dag, DagError};
+use super::event::ClusterEventBus;
 use super::model::{
     AttemptCommit, CheckResult, ClusterEvent, Plan, RunMeta, RunSnapshot, RunStatus, RunSummary,
     Task, TaskFailure, TaskId, TaskSnapshot, TaskStatus, Verdict, VerificationResult, WorkerRole,
@@ -26,7 +30,7 @@ use super::worktree::{
     CleanupPolicy, DependencyBase, SnapshotInfo, WorktreeLease, WorktreeManager,
 };
 use crate::error::{AppError, AppResult};
-use crate::event::FinishReason;
+use crate::event::{AgentOutcome, FinishReason};
 use crate::util::{format_utc, now_unix};
 
 /// 调度状态机错误
@@ -160,6 +164,28 @@ impl DagSchedule {
         self.transition(id, &[TaskStatus::Verifying], TaskStatus::Reworking)
     }
 
+    /// Worker 尝试失败后安排重试：`Running` → `Reworking`
+    pub fn request_retry(&mut self, id: &str) -> Result<(), ScheduleError> {
+        self.transition(id, &[TaskStatus::Running], TaskStatus::Reworking)
+    }
+
+    /// 当前等待重试的 `Reworking` 任务（按优先级与拓扑顺序排序）
+    pub fn rework_tasks(&self) -> Vec<TaskId> {
+        let mut tasks: Vec<(u8, usize, TaskId)> = self
+            .dag
+            .topo_order()
+            .iter()
+            .filter(|id| self.status(id) == Some(TaskStatus::Reworking))
+            .map(|id| {
+                let priority = self.dag.task(id).map(|task| task.priority).unwrap_or(0);
+                let position = self.dag.position(id).unwrap_or(usize::MAX);
+                (priority, position, id.clone())
+            })
+            .collect();
+        tasks.sort_by_key(|(priority, position, _)| (*priority, *position));
+        tasks.into_iter().map(|(_, _, id)| id).collect()
+    }
+
     /// 校验通过：`Verifying` → `Completed`，并刷新新就绪的下游任务
     pub fn complete_task(&mut self, id: &str) -> Result<Vec<TaskId>, ScheduleError> {
         self.transition(id, &[TaskStatus::Verifying], TaskStatus::Completed)?;
@@ -235,26 +261,85 @@ impl DagSchedule {
 }
 
 // ---------------------------------------------------------------------------
-// M1.1 单 Worker 顺序执行调度器
+// M1.2 并发调度器（多 Worker、预算账本、失败重试与取消）
 // ---------------------------------------------------------------------------
 
-/// 单 Worker 顺序执行调度器：在不并行的前提下按拓扑顺序执行计划中的全部任务。
-///
-/// M1.1 范围：git worktree 隔离、快照提交、RunStore 持久化、EventBus 广播、
-/// 简化 diff-only 校验记录；多 Worker 并发/依赖基线策略/完整 Verifier 在后续里程碑实现。
-pub struct DagScheduler {
-    worker: WorkerEngine,
-    worktrees: Arc<dyn WorktreeManager>,
-    store: SharedRunStore,
-    bus: Arc<ClusterEventBus>,
-    keep_worktrees: bool,
+/// 调度终止原因（影响最终 Run 状态与退出码）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunStopReason {
+    /// 用户取消（Ctrl+C）
+    User,
+    /// Run token 预算达到 100%
+    RunBudget,
+    /// Run 墙钟超时
+    RunWallClock,
+    /// token 预算达到 90% 软限制，暂停派发新任务
+    SoftBudgetPause,
+    /// 模型鉴权失败（401/403），终止整个 Run
+    FatalAuth,
+}
+
+impl RunStopReason {
+    fn label(self) -> &'static str {
+        match self {
+            Self::User => "用户取消运行",
+            Self::RunBudget => "Run token 预算耗尽",
+            Self::RunWallClock => "Run 墙钟超时",
+            Self::SoftBudgetPause => "token 预算达到 90% 软限制，暂停派发新任务",
+            Self::FatalAuth => "模型鉴权失败（401/403），终止运行",
+        }
+    }
+}
+
+struct RunningAttempt {
+    task: Task,
+    lease: WorktreeLease,
+    worker_id: String,
+    attempt: u32,
+}
+
+enum TaskAttemptResult {
+    Finished {
+        task_id: TaskId,
+        execution: WorkerExecution,
+    },
+    EngineError {
+        task_id: TaskId,
+        message: String,
+    },
+    TimedOut {
+        task_id: TaskId,
+    },
 }
 
 struct RunState {
     schedule: DagSchedule,
     snapshots: BTreeMap<TaskId, TaskSnapshot>,
     leases: BTreeMap<TaskId, WorktreeLease>,
+    running: BTreeMap<TaskId, RunningAttempt>,
+    last_failures: BTreeMap<TaskId, String>,
     started_at: Instant,
+    stop_reason: Option<RunStopReason>,
+    next_worker_seq: u64,
+    soft_paused: bool,
+    warned_scope_pairs: BTreeSet<(TaskId, TaskId)>,
+}
+
+/// M1.2 并发调度器。
+///
+/// - 按 `--agents N` 并发执行就绪任务（最多 N 个在途 Worker），依赖任务严格等待上游 `Completed`；
+/// - 无依赖但 `write_scope` 重叠的任务串行调度；
+/// - 失败重试（同一 worktree/分支/会话，最多 `max_attempts` 次），下游在最终失败后 `Skipped`；
+/// - 预算账本实时记账：70%/90% 告警、90% 暂停派发、100% 协作取消；
+/// - Run 墙钟超时取消全部任务，单任务墙钟超时按 `worker_limit` 失败并重试；
+/// - 401/403 鉴权错误终止整个 Run。
+pub struct DagScheduler {
+    worker: WorkerEngine,
+    worktrees: Arc<dyn WorktreeManager>,
+    store: SharedRunStore,
+    bus: Arc<ClusterEventBus>,
+    ledger: Arc<BudgetLedger>,
+    keep_worktrees: bool,
 }
 
 impl DagScheduler {
@@ -264,6 +349,7 @@ impl DagScheduler {
         worktrees: Arc<dyn WorktreeManager>,
         store: SharedRunStore,
         bus: Arc<ClusterEventBus>,
+        ledger: Arc<BudgetLedger>,
         keep_worktrees: bool,
     ) -> Self {
         Self {
@@ -271,20 +357,21 @@ impl DagScheduler {
             worktrees,
             store,
             bus,
+            ledger,
             keep_worktrees,
         }
     }
 
-    /// 顺序执行一个已校验的计划，写入 RunStore/报告并返回 `RunSummary`。
+    /// 执行一个已校验的计划，支持多 Worker 并发、预算控制与失败重试。
     pub async fn run(
         &self,
         run: RunMeta,
         plan: Plan,
         cancel: CancellationToken,
     ) -> AppResult<RunSummary> {
-        if run.agents != 1 {
+        if run.agents == 0 || run.agents > 16 {
             return Err(AppError::msg(format!(
-                "M1.1 仅支持 --agents 1（当前为 {}）；多 Worker 并发将在 M1.2 实现。",
+                "--agents 必须在 1～16 之间（当前为 {}）",
                 run.agents
             )));
         }
@@ -294,78 +381,162 @@ impl DagScheduler {
             schedule,
             snapshots: BTreeMap::new(),
             leases: BTreeMap::new(),
+            running: BTreeMap::new(),
+            last_failures: BTreeMap::new(),
             started_at: Instant::now(),
+            stop_reason: None,
+            next_worker_seq: 1,
+            soft_paused: false,
+            warned_scope_pairs: BTreeSet::new(),
         };
         state.snapshots = self.init_snapshots(&run, &plan, &state.schedule)?;
         self.emit_initial_ready(&plan, &state)?;
-        while !state.schedule.is_finished() {
-            if cancel.is_cancelled() {
-                self.cancel_all_tasks(&mut state, "用户取消运行")?;
+
+        let run_cancel = CancellationToken::new();
+        let wall_timed_out = Arc::new(AtomicBool::new(false));
+        let user_watcher = spawn_user_cancel_watcher(&cancel, &run_cancel);
+        let wall_watcher = spawn_wall_clock_watcher(
+            self.ledger.budget().max_wall_secs,
+            &run_cancel,
+            wall_timed_out.clone(),
+        );
+        let mut join_set: JoinSet<TaskAttemptResult> = JoinSet::new();
+        let mut cancel_grace: Option<Instant> = None;
+
+        loop {
+            self.refresh_stop_reason(&cancel, &run_cancel, &wall_timed_out, &mut state)?;
+            if state.stop_reason.is_some() && cancel_grace.is_none() {
+                cancel_grace = Some(Instant::now() + Duration::from_secs(5));
+            }
+            if state.stop_reason.is_none() {
+                self.dispatch_available(&run, &plan, &mut state, &mut join_set, &run_cancel)?;
+            }
+            if state.running.is_empty() {
+                if state.stop_reason.is_some() || state.schedule.is_finished() {
+                    break;
+                }
+                if state.soft_paused || self.ledger.run_ratio() >= PAUSE_DISPATCH_RATIO {
+                    self.apply_soft_budget_pause(&mut state)?;
+                    break;
+                }
+                let candidates = self.collect_candidates(&plan, &state);
+                if candidates.is_empty() {
+                    self.cancel_all_tasks(&mut state, "调度结束但仍有无法调度的任务")?;
+                    break;
+                }
+                // 理论上不会到达：有候选但未派发且无在途任务；避免死循环。
+                self.cancel_all_tasks(&mut state, "没有可派发的任务，取消剩余任务")?;
                 break;
             }
-            let ready = state.schedule.next_runnable(0, 1);
-            let Some(task_id) = ready.into_iter().next() else {
-                break;
-            };
-            let Some(task) = plan.task(&task_id).cloned() else {
-                return Err(AppError::msg(format!("计划中找不到任务：{task_id}")));
-            };
-            if self
-                .run_single_task(&run, &task, &mut state, &cancel)
-                .await?
-            {
-                break;
+            let joined = self.wait_next_completion(&mut join_set, cancel_grace).await;
+            match joined {
+                Some(Ok(result)) => {
+                    self.handle_attempt_result(&run, &plan, &mut state, result, &run_cancel)?;
+                }
+                Some(Err(join_error)) => {
+                    let message = format!("Worker 任务异常结束：{join_error}");
+                    self.emit_error("scheduler", "worker_task_join_error", &message, true)?;
+                    return Err(AppError::msg(message));
+                }
+                None => break,
             }
-            ensure_no_persist_error(&self.bus)?;
+        }
+
+        user_watcher.abort();
+        wall_watcher.abort();
+        if !state.running.is_empty() {
+            let remaining: Vec<TaskId> = state.running.keys().cloned().collect();
+            for task_id in remaining {
+                self.force_cancel_running_snapshot(&mut state, &task_id)?;
+            }
+            state.running.clear();
         }
         if !state.schedule.is_finished() {
-            self.cancel_all_tasks(&mut state, "调度结束但仍有未进入终态的任务")?;
+            let reason = state
+                .stop_reason
+                .map(RunStopReason::label)
+                .unwrap_or("运行结束，未执行任务取消");
+            self.cancel_all_tasks(&mut state, reason)?;
         }
-        self.finalize(run, plan, state)
+        let status = final_run_status(&state);
+        self.finalize(run, plan, state, status)
     }
 
-    async fn run_single_task(
+    async fn wait_next_completion(
         &self,
-        run: &RunMeta,
-        task: &Task,
-        state: &mut RunState,
-        cancel: &CancellationToken,
-    ) -> AppResult<bool> {
-        self.start_task(state, &task.id)?;
-        let Some(lease) = self.prepare_worktree(run, task, state)? else {
-            return Ok(false);
-        };
-        let spec = build_worker_spec(run, task, &lease);
-        let execution = match self
-            .worker
-            .run(task, &spec, "w1", &self.bus, cancel.clone())
+        join_set: &mut JoinSet<TaskAttemptResult>,
+        cancel_grace: Option<Instant>,
+    ) -> Option<Result<TaskAttemptResult, tokio::task::JoinError>> {
+        if let Some(deadline) = cancel_grace {
+            match tokio::time::timeout_at(
+                tokio::time::Instant::from_std(deadline),
+                join_set.join_next(),
+            )
             .await
-        {
-            Ok(execution) => execution,
-            Err(err) => {
-                let message = err.to_string();
-                self.emit_error(
-                    &format!("task:{}", task.id),
-                    "worker_engine_error",
-                    &message,
-                    false,
-                )?;
-                self.fail_task_and_downstream(state, &task.id, "worker_engine_error", &message)?;
-                return Ok(false);
+            {
+                Ok(result) => result,
+                Err(_) => {
+                    join_set.abort_all();
+                    None
+                }
             }
-        };
-        self.record_worker_usage(state, &task.id, &execution)?;
-        if cancel.is_cancelled() || execution.outcome.reason == FinishReason::Cancelled {
-            self.handle_worker_cancelled(task, state, &lease, execution)?;
-            self.cancel_all_tasks(state, "用户取消运行")?;
-            return Ok(true);
-        }
-        if execution.outcome.reason == FinishReason::Completed {
-            self.handle_worker_success(task, state, &lease, execution)?;
         } else {
-            self.handle_worker_failure(task, state, &lease, execution)?;
+            join_set.join_next().await
         }
-        Ok(false)
+    }
+
+    fn refresh_stop_reason(
+        &self,
+        user_cancel: &CancellationToken,
+        run_cancel: &CancellationToken,
+        wall_timed_out: &Arc<AtomicBool>,
+        state: &mut RunState,
+    ) -> AppResult<()> {
+        if user_cancel.is_cancelled() && !run_cancel.is_cancelled() {
+            run_cancel.cancel();
+        }
+        if !run_cancel.is_cancelled() && self.ledger.is_run_exhausted() {
+            run_cancel.cancel();
+        }
+        if !run_cancel.is_cancelled() || state.stop_reason.is_some() {
+            return Ok(());
+        }
+        let reason = if user_cancel.is_cancelled() {
+            RunStopReason::User
+        } else if self.ledger.is_run_exhausted() {
+            RunStopReason::RunBudget
+        } else if wall_timed_out.load(Ordering::SeqCst) {
+            RunStopReason::RunWallClock
+        } else {
+            RunStopReason::User
+        };
+        if reason == RunStopReason::RunWallClock {
+            let limit = self.ledger.budget().max_wall_secs;
+            let used = state.started_at.elapsed().as_secs();
+            self.bus.emit(ClusterEvent::BudgetExhausted {
+                scope: "run_wall".to_string(),
+                used,
+                limit,
+            })?;
+        }
+        self.bus.emit(ClusterEvent::RunCancelling {
+            reason: reason.label().to_string(),
+        })?;
+        state.stop_reason = Some(reason);
+        Ok(())
+    }
+
+    fn apply_soft_budget_pause(&self, state: &mut RunState) -> AppResult<()> {
+        let used = self.ledger.run_used();
+        let limit = self.ledger.run_limit();
+        if state.stop_reason.is_none() {
+            self.bus.emit(ClusterEvent::RunCancelling {
+                reason: format!("token 预算达到 90% 软限制（{used}/{limit}），暂停派发新任务"),
+            })?;
+            state.stop_reason = Some(RunStopReason::SoftBudgetPause);
+        }
+        self.cancel_all_tasks(state, "已达到 token 预算软限制（90%），暂停派发新任务")?;
+        Ok(())
     }
 
     fn init_snapshots(
@@ -419,34 +590,218 @@ impl DagScheduler {
         Ok(())
     }
 
-    fn start_task(&self, state: &mut RunState, task_id: &str) -> AppResult<()> {
-        let from = state
+    fn collect_candidates(&self, plan: &Plan, state: &RunState) -> Vec<TaskId> {
+        let mut candidates: Vec<(u8, usize, TaskId)> = Vec::new();
+        for task_id in state
             .schedule
-            .status(task_id)
-            .ok_or_else(|| AppError::msg(format!("未知任务：{task_id}")))?;
-        state.schedule.start_task(task_id).map_err(schedule_error)?;
-        if let Some(snapshot) = state.snapshots.get_mut(task_id) {
-            snapshot.status = TaskStatus::Running;
-            snapshot.attempt = 1;
-            snapshot.updated_at = now_iso();
-            self.save_task(snapshot)?;
+            .ready_tasks()
+            .into_iter()
+            .chain(state.schedule.rework_tasks())
+        {
+            let Some(task) = plan.task(&task_id) else {
+                continue;
+            };
+            let position = state
+                .schedule
+                .dag()
+                .position(&task_id)
+                .unwrap_or(usize::MAX);
+            candidates.push((task.priority, position, task_id));
         }
-        self.bus.emit(ClusterEvent::TaskStatusChanged {
-            task_id: task_id.to_string(),
-            from,
-            to: TaskStatus::Running,
-            attempt: 1,
-            reason: None,
-        })?;
+        candidates.sort_by_key(|(priority, position, _)| (*priority, *position));
+        candidates
+            .into_iter()
+            .map(|(_, _, task_id)| task_id)
+            .collect()
+    }
+
+    fn dispatch_available(
+        &self,
+        run: &RunMeta,
+        plan: &Plan,
+        state: &mut RunState,
+        join_set: &mut JoinSet<TaskAttemptResult>,
+        run_cancel: &CancellationToken,
+    ) -> AppResult<()> {
+        let max_agents = run.agents.max(1) as usize;
+        while state.running.len() < max_agents {
+            if run_cancel.is_cancelled() {
+                break;
+            }
+            if self.ledger.run_ratio() >= PAUSE_DISPATCH_RATIO {
+                state.soft_paused = true;
+                break;
+            }
+            let candidates = self.collect_candidates(plan, state);
+            let mut chosen: Option<Task> = None;
+            for task_id in candidates {
+                let Some(task) = plan.task(&task_id) else {
+                    continue;
+                };
+                if conflicts_with_running(task, &state.running) {
+                    self.warn_scope_conflict(state, task)?;
+                    continue;
+                }
+                chosen = Some(task.clone());
+                break;
+            }
+            let Some(task) = chosen else {
+                break;
+            };
+            self.dispatch_task(run, &task, state, join_set, run_cancel)?;
+        }
         Ok(())
     }
 
-    fn prepare_worktree(
+    fn warn_scope_conflict(&self, state: &mut RunState, task: &Task) -> AppResult<()> {
+        if task.write_scope.is_empty() {
+            return Ok(());
+        }
+        let conflicting: Vec<TaskId> = state
+            .running
+            .values()
+            .filter(|active| {
+                active.task.write_scope.iter().any(|running_scope| {
+                    task.write_scope
+                        .iter()
+                        .any(|scope| scopes_overlap(scope, running_scope))
+                })
+            })
+            .map(|active| active.task.id.clone())
+            .collect();
+        for running_id in conflicting {
+            if state
+                .warned_scope_pairs
+                .insert((task.id.clone(), running_id.clone()))
+            {
+                self.emit_error(
+                    "scheduler",
+                    "write_scope_conflict",
+                    &format!(
+                        "任务 {} 与运行中的任务 {running_id} 写入范围可能重叠，已串行化调度（等待其完成后再开始）",
+                        task.id
+                    ),
+                    false,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn dispatch_task(
+        &self,
+        run: &RunMeta,
+        task: &Task,
+        state: &mut RunState,
+        join_set: &mut JoinSet<TaskAttemptResult>,
+        run_cancel: &CancellationToken,
+    ) -> AppResult<()> {
+        let task_id = task.id.clone();
+        let lease = match self.ensure_lease(run, task, state)? {
+            Some(lease) => lease,
+            None => return Ok(()),
+        };
+        let from = state
+            .schedule
+            .status(&task_id)
+            .ok_or_else(|| AppError::msg(format!("未知任务：{task_id}")))?;
+        let attempt = state
+            .snapshots
+            .get(&task_id)
+            .map(|snapshot| snapshot.attempt)
+            .unwrap_or(0)
+            .saturating_add(1);
+        state
+            .schedule
+            .start_task(&task_id)
+            .map_err(schedule_error)?;
+        if let Some(snapshot) = state.snapshots.get_mut(&task_id) {
+            snapshot.status = TaskStatus::Running;
+            snapshot.attempt = attempt;
+            snapshot.error = None;
+            snapshot.updated_at = now_iso();
+            self.save_task(snapshot)?;
+        }
+        let reason = (from == TaskStatus::Reworking).then(|| "retrying_after_failure".to_string());
+        self.bus.emit(ClusterEvent::TaskStatusChanged {
+            task_id: task_id.clone(),
+            from,
+            to: TaskStatus::Running,
+            attempt,
+            reason,
+        })?;
+
+        let existing_session = state
+            .snapshots
+            .get(&task_id)
+            .and_then(|snapshot| snapshot.session_id.clone());
+        let previous_failure = state.last_failures.get(&task_id).cloned();
+        let spec = build_worker_spec(
+            run,
+            task,
+            &lease,
+            attempt,
+            existing_session,
+            previous_failure.as_deref(),
+        );
+        let worker_id = format!("w{}", state.next_worker_seq);
+        state.next_worker_seq = state.next_worker_seq.saturating_add(1);
+        let task_cancel = run_cancel.child_token();
+        let max_task_secs = self.ledger.budget().max_task_secs;
+        let worker = self.worker.clone();
+        let bus = self.bus.clone();
+        let run_token = run_cancel.clone();
+        let task_for_spawn = task.clone();
+        let task_id_for_spawn = task_id.clone();
+        let task_cancel_for_spawn = task_cancel.clone();
+        let worker_id_for_spawn = worker_id.clone();
+        state.running.insert(
+            task_id,
+            RunningAttempt {
+                task: task.clone(),
+                lease,
+                worker_id,
+                attempt,
+            },
+        );
+        join_set.spawn(async move {
+            let future = worker.run(
+                &task_for_spawn,
+                &spec,
+                &worker_id_for_spawn,
+                &bus,
+                task_cancel_for_spawn.clone(),
+                &run_token,
+            );
+            match tokio::time::timeout(Duration::from_secs(max_task_secs), future).await {
+                Ok(Ok(execution)) => TaskAttemptResult::Finished {
+                    task_id: task_id_for_spawn,
+                    execution,
+                },
+                Ok(Err(err)) => TaskAttemptResult::EngineError {
+                    task_id: task_id_for_spawn,
+                    message: err.to_string(),
+                },
+                Err(_) => {
+                    task_cancel_for_spawn.cancel();
+                    TaskAttemptResult::TimedOut {
+                        task_id: task_id_for_spawn,
+                    }
+                }
+            }
+        });
+        Ok(())
+    }
+
+    fn ensure_lease(
         &self,
         run: &RunMeta,
         task: &Task,
         state: &mut RunState,
     ) -> AppResult<Option<WorktreeLease>> {
+        if let Some(existing) = state.leases.get(&task.id).cloned() {
+            return Ok(Some(existing));
+        }
         let dependencies = collect_dependency_bases(task, &state.snapshots);
         match self.worktrees.prepare(run, task, &dependencies) {
             Ok(lease) => {
@@ -478,94 +833,337 @@ impl DagScheduler {
         }
     }
 
-    fn record_worker_usage(
+    fn handle_attempt_result(
         &self,
+        run: &RunMeta,
+        plan: &Plan,
         state: &mut RunState,
-        task_id: &str,
-        execution: &WorkerExecution,
+        result: TaskAttemptResult,
+        run_cancel: &CancellationToken,
     ) -> AppResult<()> {
-        if let Some(snapshot) = state.snapshots.get_mut(task_id) {
+        let task_id = match &result {
+            TaskAttemptResult::Finished { task_id, .. }
+            | TaskAttemptResult::EngineError { task_id, .. }
+            | TaskAttemptResult::TimedOut { task_id } => task_id.clone(),
+        };
+        let Some(active) = state.running.remove(&task_id) else {
+            return Ok(());
+        };
+        match result {
+            TaskAttemptResult::Finished { execution, .. } => {
+                self.handle_finished_attempt(run, plan, state, active, execution, run_cancel)
+            }
+            TaskAttemptResult::EngineError { message, .. } => {
+                self.sync_task_tokens(state, &active.task.id)?;
+                let outcome = synthetic_outcome(FinishReason::Error, &message);
+                self.handle_failed_attempt(
+                    state,
+                    active,
+                    "worker_engine_error",
+                    &message,
+                    outcome,
+                    true,
+                    false,
+                    run_cancel,
+                )
+            }
+            TaskAttemptResult::TimedOut { .. } => {
+                self.sync_task_tokens(state, &active.task.id)?;
+                let message = format!(
+                    "任务执行超过墙钟上限（{} 秒）",
+                    self.ledger.budget().max_task_secs
+                );
+                let outcome = synthetic_outcome(FinishReason::Error, &message);
+                self.handle_failed_attempt(
+                    state,
+                    active,
+                    "worker_limit",
+                    &message,
+                    outcome,
+                    true,
+                    false,
+                    run_cancel,
+                )
+            }
+        }
+    }
+
+    fn handle_finished_attempt(
+        &self,
+        run: &RunMeta,
+        plan: &Plan,
+        state: &mut RunState,
+        active: RunningAttempt,
+        execution: WorkerExecution,
+        run_cancel: &CancellationToken,
+    ) -> AppResult<()> {
+        let task_id = active.task.id.clone();
+        self.sync_task_tokens(state, &task_id)?;
+        if let Some(snapshot) = state.snapshots.get_mut(&task_id) {
             snapshot.session_id = Some(execution.session_id.clone());
             snapshot.turns_used = snapshot.turns_used.saturating_add(execution.outcome.turns);
-            snapshot.tokens_used = snapshot
-                .tokens_used
-                .saturating_add(execution.outcome.total_tokens());
             snapshot.updated_at = now_iso();
             self.save_task(snapshot)?;
         }
-        Ok(())
+        if run_cancel.is_cancelled() || self.ledger.is_run_exhausted() {
+            if self.ledger.is_run_exhausted() && !run_cancel.is_cancelled() {
+                run_cancel.cancel();
+            }
+            return self.handle_cancelled_attempt(state, active, execution);
+        }
+        if self.ledger.is_task_exhausted(&task_id) {
+            let message = format!(
+                "任务 token 预算耗尽（{}/{}）",
+                self.ledger.task_used(&task_id),
+                self.ledger.budget().max_tokens_per_task
+            );
+            return self.handle_failed_attempt(
+                state,
+                active,
+                "worker_limit",
+                &message,
+                execution.outcome,
+                false,
+                false,
+                run_cancel,
+            );
+        }
+        match execution.outcome.reason {
+            FinishReason::Completed => self.handle_success_attempt(state, active, execution),
+            FinishReason::Cancelled => self.handle_failed_attempt(
+                state,
+                active,
+                "worker_limit",
+                "Worker 被取消",
+                execution.outcome,
+                true,
+                false,
+                run_cancel,
+            ),
+            FinishReason::Error | FinishReason::MaxTurns | FinishReason::TokenBudgetExceeded => {
+                let message = execution
+                    .outcome
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| execution.outcome.reason.label_zh().to_string());
+                let auth = is_auth_error(&message);
+                let code = if auth {
+                    "auth_error"
+                } else if execution.outcome.reason == FinishReason::Error {
+                    "worker_error"
+                } else {
+                    "worker_limit"
+                };
+                let retryable = !auth && !self.ledger.is_task_exhausted(&task_id);
+                let _ = (run, plan);
+                self.handle_failed_attempt(
+                    state,
+                    active,
+                    code,
+                    &message,
+                    execution.outcome,
+                    retryable,
+                    auth,
+                    run_cancel,
+                )
+            }
+        }
     }
 
-    fn handle_worker_success(
+    fn handle_success_attempt(
         &self,
-        task: &Task,
         state: &mut RunState,
-        lease: &WorktreeLease,
+        active: RunningAttempt,
         execution: WorkerExecution,
     ) -> AppResult<()> {
-        let scope = format!("task:{}", task.id);
-        let message = format!("qihive({}): attempt 1 - {}", task.id, task.title);
-        let snapshot_info = match self.worktrees.snapshot(lease, &message) {
+        let task = active.task.clone();
+        let task_id = task.id.clone();
+        let scope = format!("task:{task_id}");
+        let message = format!(
+            "qihive({task_id}): attempt {} - {}",
+            active.attempt, task.title
+        );
+        let snapshot_info = match self.worktrees.snapshot(&active.lease, &message) {
             Ok(info) => info,
             Err(err) => {
                 let error_text = err.to_string();
                 self.emit_error(&scope, err.code(), &error_text, false)?;
+                self.sync_task_tokens(state, &task_id)?;
                 self.bus.emit(ClusterEvent::WorkerFinished {
-                    task_id: task.id.clone(),
-                    worker_id: execution.worker_id,
-                    attempt: 1,
+                    task_id: task_id.clone(),
+                    worker_id: active.worker_id,
+                    attempt: active.attempt,
                     outcome: execution.outcome,
                     commit_sha: None,
                 })?;
-                self.fail_task_and_downstream(state, &task.id, err.code(), &error_text)?;
+                self.fail_task_and_downstream(state, &task_id, err.code(), &error_text)?;
                 return Ok(());
             }
         };
-        self.update_commit_record(state, &task.id, 1, Some(&snapshot_info))?;
-        self.export_patch_artifact(lease, &task.id)?;
+        self.update_commit_record(state, &task_id, active.attempt, Some(&snapshot_info))?;
+        self.export_patch_artifact(&active.lease, &task_id)?;
+        self.sync_task_tokens(state, &task_id)?;
         self.bus.emit(ClusterEvent::WorkerFinished {
-            task_id: task.id.clone(),
-            worker_id: execution.worker_id,
-            attempt: 1,
+            task_id: task_id.clone(),
+            worker_id: active.worker_id,
+            attempt: active.attempt,
             outcome: execution.outcome,
             commit_sha: snapshot_info.commit_sha.clone(),
         })?;
-
         let from = state
             .schedule
-            .status(&task.id)
+            .status(&task_id)
             .unwrap_or(TaskStatus::Running);
         state
             .schedule
-            .begin_verification(&task.id)
+            .begin_verification(&task_id)
             .map_err(schedule_error)?;
         self.record_status_change(
             state,
-            &task.id,
+            &task_id,
             from,
             TaskStatus::Verifying,
-            1,
+            active.attempt,
             Some("worker_completed"),
         )?;
-        let result = self.run_minimal_verification(task, state, &snapshot_info)?;
+        self.run_minimal_verification(&task, state, &snapshot_info, active.attempt)?;
         let from_verify = state
             .schedule
-            .status(&task.id)
+            .status(&task_id)
             .unwrap_or(TaskStatus::Verifying);
         let newly_ready = state
             .schedule
-            .complete_task(&task.id)
+            .complete_task(&task_id)
             .map_err(schedule_error)?;
-        let _ = result;
         self.record_status_change(
             state,
-            &task.id,
+            &task_id,
             from_verify,
             TaskStatus::Completed,
-            1,
+            active.attempt,
             Some("completed"),
         )?;
         self.mark_ready_tasks(state, &newly_ready)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_failed_attempt(
+        &self,
+        state: &mut RunState,
+        active: RunningAttempt,
+        code: &str,
+        message: &str,
+        outcome: AgentOutcome,
+        retryable: bool,
+        fatal: bool,
+        run_cancel: &CancellationToken,
+    ) -> AppResult<()> {
+        let task_id = active.task.id.clone();
+        let snapshot_message = format!(
+            "qihive({task_id}): attempt {} (failed: {code})",
+            active.attempt
+        );
+        let snapshot_info =
+            self.snapshot_best_effort(&active.lease, &snapshot_message, &task_id)?;
+        self.update_commit_record(state, &task_id, active.attempt, snapshot_info.as_ref())?;
+        self.export_patch_artifact(&active.lease, &task_id)?;
+        self.sync_task_tokens(state, &task_id)?;
+        let commit_sha = snapshot_info.and_then(|info| info.commit_sha);
+        self.bus.emit(ClusterEvent::WorkerFinished {
+            task_id: task_id.clone(),
+            worker_id: active.worker_id,
+            attempt: active.attempt,
+            outcome,
+            commit_sha,
+        })?;
+        self.emit_error(&format!("task:{task_id}"), code, message, fatal)?;
+        if fatal {
+            if state.stop_reason.is_none() {
+                state.stop_reason = Some(RunStopReason::FatalAuth);
+                self.bus.emit(ClusterEvent::RunCancelling {
+                    reason: RunStopReason::FatalAuth.label().to_string(),
+                })?;
+            }
+            run_cancel.cancel();
+        }
+        let max_attempts = state
+            .snapshots
+            .get(&task_id)
+            .map(|snapshot| snapshot.max_attempts)
+            .unwrap_or(1)
+            .max(1);
+        let can_retry = retryable && !fatal && active.attempt < max_attempts;
+        if can_retry {
+            state
+                .last_failures
+                .insert(task_id.clone(), message.to_string());
+            let from = state
+                .schedule
+                .status(&task_id)
+                .unwrap_or(TaskStatus::Running);
+            state
+                .schedule
+                .request_retry(&task_id)
+                .map_err(schedule_error)?;
+            if let Some(snapshot) = state.snapshots.get_mut(&task_id) {
+                snapshot.status = TaskStatus::Reworking;
+                snapshot.updated_at = now_iso();
+                self.save_task(snapshot)?;
+            }
+            self.bus.emit(ClusterEvent::TaskStatusChanged {
+                task_id,
+                from,
+                to: TaskStatus::Reworking,
+                attempt: active.attempt,
+                reason: Some(format!(
+                    "{code}: {message}（准备第 {} 次尝试）",
+                    active.attempt + 1
+                )),
+            })?;
+            Ok(())
+        } else {
+            self.fail_task_and_downstream(state, &task_id, code, message)
+        }
+    }
+
+    fn handle_cancelled_attempt(
+        &self,
+        state: &mut RunState,
+        active: RunningAttempt,
+        execution: WorkerExecution,
+    ) -> AppResult<()> {
+        let task_id = active.task.id.clone();
+        let snapshot_message = format!("qihive({task_id}): attempt {} (cancelled)", active.attempt);
+        let snapshot_info =
+            self.snapshot_best_effort(&active.lease, &snapshot_message, &task_id)?;
+        self.update_commit_record(state, &task_id, active.attempt, snapshot_info.as_ref())?;
+        self.export_patch_artifact(&active.lease, &task_id)?;
+        self.sync_task_tokens(state, &task_id)?;
+        let commit_sha = snapshot_info.and_then(|info| info.commit_sha);
+        self.bus.emit(ClusterEvent::WorkerFinished {
+            task_id,
+            worker_id: active.worker_id,
+            attempt: active.attempt,
+            outcome: execution.outcome,
+            commit_sha,
+        })?;
+        Ok(())
+    }
+
+    fn force_cancel_running_snapshot(&self, state: &mut RunState, task_id: &str) -> AppResult<()> {
+        if let Some(active) = state.running.remove(task_id) {
+            let snapshot_message = format!(
+                "qihive({task_id}): attempt {} (forced-cancel)",
+                active.attempt
+            );
+            if let Some(info) =
+                self.snapshot_best_effort(&active.lease, &snapshot_message, task_id)?
+            {
+                self.update_commit_record(state, task_id, active.attempt, Some(&info))?;
+            }
+            self.export_patch_artifact(&active.lease, task_id)?;
+        }
         Ok(())
     }
 
@@ -574,13 +1172,14 @@ impl DagScheduler {
         task: &Task,
         state: &mut RunState,
         snapshot_info: &SnapshotInfo,
-    ) -> AppResult<VerificationResult> {
+        attempt: u32,
+    ) -> AppResult<()> {
         self.bus.emit(ClusterEvent::VerificationStarted {
             task_id: task.id.clone(),
-            attempt: 1,
-            verifier: "m1.1-diff-only".to_string(),
+            attempt,
+            verifier: "m1.2-diff-only".to_string(),
         })?;
-        let result = build_minimal_verification(task, 1, snapshot_info);
+        let result = build_minimal_verification(task, attempt, snapshot_info);
         {
             let guard = lock_store(&self.store);
             guard.save_verification(&result)?;
@@ -592,64 +1191,8 @@ impl DagScheduler {
         }
         self.bus.emit(ClusterEvent::VerificationFinished {
             task_id: task.id.clone(),
-            attempt: 1,
-            result: result.clone(),
-        })?;
-        Ok(result)
-    }
-
-    fn handle_worker_failure(
-        &self,
-        task: &Task,
-        state: &mut RunState,
-        lease: &WorktreeLease,
-        execution: WorkerExecution,
-    ) -> AppResult<()> {
-        let code = match execution.outcome.reason {
-            FinishReason::Error => "worker_error",
-            FinishReason::MaxTurns | FinishReason::TokenBudgetExceeded => "worker_limit",
-            _ => "worker_failed",
-        };
-        let message = execution
-            .outcome
-            .error
-            .clone()
-            .unwrap_or_else(|| execution.outcome.reason.label_zh().to_string());
-        let message_text = format!("qihive({}): attempt 1 (failed)", task.id);
-        let snapshot_info = self.snapshot_best_effort(lease, &message_text, &task.id)?;
-        self.update_commit_record(state, &task.id, 1, snapshot_info.as_ref())?;
-        self.export_patch_artifact(lease, &task.id)?;
-        let commit_sha = snapshot_info.and_then(|info| info.commit_sha);
-        self.bus.emit(ClusterEvent::WorkerFinished {
-            task_id: task.id.clone(),
-            worker_id: execution.worker_id,
-            attempt: 1,
-            outcome: execution.outcome,
-            commit_sha,
-        })?;
-        self.emit_error(&format!("task:{}", task.id), code, &message, false)?;
-        self.fail_task_and_downstream(state, &task.id, code, &message)?;
-        Ok(())
-    }
-
-    fn handle_worker_cancelled(
-        &self,
-        task: &Task,
-        state: &mut RunState,
-        lease: &WorktreeLease,
-        execution: WorkerExecution,
-    ) -> AppResult<()> {
-        let message_text = format!("qihive({}): attempt 1 (cancelled)", task.id);
-        let snapshot_info = self.snapshot_best_effort(lease, &message_text, &task.id)?;
-        self.update_commit_record(state, &task.id, 1, snapshot_info.as_ref())?;
-        self.export_patch_artifact(lease, &task.id)?;
-        let commit_sha = snapshot_info.and_then(|info| info.commit_sha);
-        self.bus.emit(ClusterEvent::WorkerFinished {
-            task_id: task.id.clone(),
-            worker_id: execution.worker_id,
-            attempt: 1,
-            outcome: execution.outcome,
-            commit_sha,
+            attempt,
+            result,
         })?;
         Ok(())
     }
@@ -693,6 +1236,18 @@ impl DagScheduler {
             }
             snapshot.updated_at = now_iso();
             self.save_task(snapshot)?;
+        }
+        Ok(())
+    }
+
+    fn sync_task_tokens(&self, state: &mut RunState, task_id: &str) -> AppResult<()> {
+        let tokens = self.ledger.task_used(task_id);
+        if let Some(snapshot) = state.snapshots.get_mut(task_id) {
+            if snapshot.tokens_used != tokens {
+                snapshot.tokens_used = tokens;
+                snapshot.updated_at = now_iso();
+                self.save_task(snapshot)?;
+            }
         }
         Ok(())
     }
@@ -825,8 +1380,15 @@ impl DagScheduler {
         Ok(())
     }
 
-    fn finalize(&self, run: RunMeta, plan: Plan, mut state: RunState) -> AppResult<RunSummary> {
+    fn finalize(
+        &self,
+        run: RunMeta,
+        plan: Plan,
+        mut state: RunState,
+        status: RunStatus,
+    ) -> AppResult<RunSummary> {
         for task in &plan.tasks {
+            self.sync_task_tokens(&mut state, &task.id)?;
             let completed = state
                 .snapshots
                 .get(&task.id)
@@ -869,8 +1431,7 @@ impl DagScheduler {
                 }
             }
         }
-        let status = compute_run_status(&state.schedule);
-        let total_tokens: u64 = state.snapshots.values().map(|s| s.tokens_used).sum();
+        let total_tokens = self.ledger.run_used();
         let total_turns: u32 = state.snapshots.values().map(|s| s.turns_used).sum();
         let duration_ms = state.started_at.elapsed().as_millis() as u64;
         let ordered_snapshots: Vec<TaskSnapshot> = plan
@@ -885,7 +1446,7 @@ impl DagScheduler {
                 guard.patches_dir().to_string_lossy().into_owned(),
             )
         };
-        let summary = build_run_summary(
+        let mut summary = build_run_summary(
             &run,
             &plan,
             &ordered_snapshots,
@@ -894,6 +1455,7 @@ impl DagScheduler {
             Some(report_path),
             Some(patches_dir),
         );
+        summary.total_tokens = total_tokens;
         let report = render_report_markdown(&run, &plan, &summary, &ordered_snapshots);
         {
             let guard = lock_store(&self.store);
@@ -931,6 +1493,35 @@ impl DagScheduler {
     }
 }
 
+fn spawn_user_cancel_watcher(
+    user_cancel: &CancellationToken,
+    run_cancel: &CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    let user = user_cancel.clone();
+    let run = run_cancel.clone();
+    tokio::spawn(async move {
+        user.cancelled().await;
+        run.cancel();
+    })
+}
+
+fn spawn_wall_clock_watcher(
+    max_wall_secs: u64,
+    run_cancel: &CancellationToken,
+    wall_timed_out: Arc<AtomicBool>,
+) -> tokio::task::JoinHandle<()> {
+    let run = run_cancel.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(max_wall_secs)) => {
+                wall_timed_out.store(true, Ordering::SeqCst);
+                run.cancel();
+            }
+            _ = run.cancelled() => {}
+        }
+    })
+}
+
 fn lock_store(store: &SharedRunStore) -> MutexGuard<'_, RunStore> {
     store
         .lock()
@@ -943,6 +1534,19 @@ fn schedule_error(err: ScheduleError) -> AppError {
 
 fn now_iso() -> String {
     format_utc(now_unix())
+}
+
+fn conflicts_with_running(task: &Task, running: &BTreeMap<TaskId, RunningAttempt>) -> bool {
+    if task.write_scope.is_empty() {
+        return false;
+    }
+    running.values().any(|active| {
+        active.task.write_scope.iter().any(|running_scope| {
+            task.write_scope
+                .iter()
+                .any(|scope| scopes_overlap(scope, running_scope))
+        })
+    })
 }
 
 fn collect_dependency_bases(
@@ -959,8 +1563,9 @@ fn collect_dependency_bases(
         }
         let Some(commit) = snapshot
             .commits
-            .last()
-            .and_then(|commit| commit.commit_sha.clone())
+            .iter()
+            .rev()
+            .find_map(|commit| commit.commit_sha.clone())
         else {
             continue;
         };
@@ -976,7 +1581,14 @@ fn collect_dependency_bases(
     dependencies
 }
 
-fn build_worker_spec(run: &RunMeta, task: &Task, lease: &WorktreeLease) -> WorkerSpec {
+fn build_worker_spec(
+    run: &RunMeta,
+    task: &Task,
+    lease: &WorktreeLease,
+    attempt: u32,
+    session_id: Option<String>,
+    previous_failure: Option<&str>,
+) -> WorkerSpec {
     let mut spec = WorkerSpec {
         run_id: run.run_id.clone(),
         task_id: task.id.clone(),
@@ -986,11 +1598,43 @@ fn build_worker_spec(run: &RunMeta, task: &Task, lease: &WorktreeLease) -> Worke
         worktree: lease.path.clone(),
         branch: lease.branch.clone(),
         base_commit: lease.base_commit.clone(),
-        attempt: 1,
-        session_id: None,
+        attempt,
+        session_id,
     };
-    spec.prompt = build_worker_prompt(task, &spec);
+    let mut prompt = build_worker_prompt(task, &spec);
+    if attempt > 1 || previous_failure.is_some() {
+        prompt.push_str("\n\n重试说明：");
+        prompt.push_str(&format!(
+            "\n- 这是第 {attempt} 次尝试；当前 worktree 中保留了之前尝试的快照提交。"
+        ));
+        if let Some(reason) = previous_failure {
+            prompt.push_str(&format!("\n- 上一次尝试失败/超时原因：{reason}"));
+        }
+        prompt.push_str(
+            "\n- 请基于当前工作区已有改动继续修复，优先完成最核心的验收标准，避免重复无效操作。",
+        );
+    }
+    spec.prompt = prompt;
     spec
+}
+
+fn synthetic_outcome(reason: FinishReason, message: &str) -> AgentOutcome {
+    AgentOutcome {
+        reason,
+        turns: 0,
+        assistant_text: String::new(),
+        input_tokens: 0,
+        output_tokens: 0,
+        error: Some(message.to_string()),
+    }
+}
+
+fn is_auth_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("http 401")
+        || lower.contains("http 403")
+        || message.contains("鉴权失败")
+        || message.contains("API Key")
 }
 
 fn build_minimal_verification(
@@ -1000,12 +1644,12 @@ fn build_minimal_verification(
 ) -> VerificationResult {
     let summary = if snapshot.changed_files.is_empty() {
         format!(
-            "Worker 已完成，无文件改动（diff: {}）；M1.1 仅记录 diff 摘要",
+            "Worker 已完成，无文件改动（diff: {}）；M1.2 仅记录 diff 摘要",
             snapshot.diff_stat
         )
     } else {
         format!(
-            "Worker 已完成，{} 个文件变更（{}）；M1.1 仅记录 diff 摘要，未执行独立校验",
+            "Worker 已完成，{} 个文件变更（{}）；M1.2 仅记录 diff 摘要，未执行独立校验",
             snapshot.changed_files.len(),
             snapshot.diff_stat
         )
@@ -1013,7 +1657,7 @@ fn build_minimal_verification(
     VerificationResult {
         task_id: task.id.clone(),
         attempt,
-        verifier: "m1.1-diff-only".to_string(),
+        verifier: "m1.2-diff-only".to_string(),
         verdict: Verdict::Passed,
         passed: true,
         score: None,
@@ -1030,7 +1674,7 @@ fn build_minimal_verification(
         feedback: None,
         degraded: true,
         degraded_reason: Some(
-            "M1.1 尚未启用独立 Verifier，仅记录 Worker 完成状态与 diff 摘要；完整校验与返工将在 M1.3 实现"
+            "M1.2 尚未启用独立 Verifier，仅记录 Worker 完成状态与 diff 摘要；完整校验与返工将在 M1.3 实现"
                 .to_string(),
         ),
         commit_sha: Some(snapshot.head_sha.clone()),
@@ -1054,6 +1698,17 @@ fn compute_run_status(schedule: &DagSchedule) -> RunStatus {
         RunStatus::PartiallyCompleted
     } else {
         RunStatus::Failed
+    }
+}
+
+fn final_run_status(state: &RunState) -> RunStatus {
+    match state.stop_reason {
+        Some(RunStopReason::User) => RunStatus::Cancelled,
+        Some(
+            RunStopReason::RunBudget | RunStopReason::RunWallClock | RunStopReason::SoftBudgetPause,
+        ) => RunStatus::BudgetExhausted,
+        Some(RunStopReason::FatalAuth) => RunStatus::Failed,
+        None => compute_run_status(&state.schedule),
     }
 }
 
