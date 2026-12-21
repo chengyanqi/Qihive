@@ -61,6 +61,16 @@ fn handle_connection(protocol: Protocol, stream: &mut TcpStream) -> io::Result<(
         Some(value) => value,
         None => return Ok(()),
     };
+    if is_planner_request(protocol, &request) {
+        eprintln!("[mock] 收到规划请求（协议={protocol:?}，tools 含 submit_plan）");
+        let plan = demo_plan();
+        let argument_text = plan.to_string();
+        let chunks = match protocol {
+            Protocol::OpenAi => build_openai_planner_chunks(&argument_text),
+            Protocol::Anthropic => build_anthropic_planner_chunks(&argument_text),
+        };
+        return write_sse_chunks(stream, &chunks);
+    }
     let tool_results = count_tool_results(protocol, &request);
     log_tool_results(protocol, &request);
     eprintln!("[mock] 收到请求（协议={protocol:?}，已完成工具数={tool_results}）");
@@ -69,6 +79,10 @@ fn handle_connection(protocol: Protocol, stream: &mut TcpStream) -> io::Result<(
         Protocol::OpenAi => build_openai_chunks(tool_results, preamble, tool, final_text),
         Protocol::Anthropic => build_anthropic_chunks(tool_results, preamble, tool, final_text),
     };
+    write_sse_chunks(stream, &chunks)
+}
+
+fn write_sse_chunks(stream: &mut TcpStream, chunks: &[String]) -> io::Result<()> {
     let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
     stream.write_all(header.as_bytes())?;
     stream.flush()?;
@@ -78,6 +92,167 @@ fn handle_connection(protocol: Protocol, stream: &mut TcpStream) -> io::Result<(
         sleep(Duration::from_millis(35));
     }
     Ok(())
+}
+
+fn is_planner_request(protocol: Protocol, request: &Value) -> bool {
+    let Some(tools) = request.get("tools").and_then(Value::as_array) else {
+        return false;
+    };
+    match protocol {
+        Protocol::OpenAi => tools.iter().any(|tool| {
+            tool.pointer("/function/name").and_then(Value::as_str) == Some("submit_plan")
+        }),
+        Protocol::Anthropic => tools
+            .iter()
+            .any(|tool| tool.get("name").and_then(Value::as_str) == Some("submit_plan")),
+    }
+}
+
+fn demo_plan() -> Value {
+    json!({
+        "goal": "演示：为 Qihive 添加示例功能",
+        "notes": "mock 网关生成的演示计划（t1 → t2/t3 → t4）",
+        "tasks": [
+            {
+                "id": "t1",
+                "title": "定义数据结构",
+                "description": "在 src/model.rs 中定义示例功能所需的数据结构",
+                "kind": "implement",
+                "depends_on": [],
+                "files_hint": ["src/model.rs"],
+                "write_scope": ["src/model.rs"],
+                "acceptance_criteria": ["cargo check 通过"],
+                "verify_commands": ["cargo check"],
+                "priority": 0
+            },
+            {
+                "id": "t2",
+                "title": "实现核心逻辑",
+                "description": "在 src/service.rs 中实现示例功能核心逻辑",
+                "kind": "implement",
+                "depends_on": ["t1"],
+                "files_hint": ["src/service.rs"],
+                "write_scope": ["src/service.rs"],
+                "acceptance_criteria": ["相关单元测试通过"],
+                "verify_commands": ["cargo test"],
+                "max_attempts": 2
+            },
+            {
+                "id": "t3",
+                "title": "编写单元测试",
+                "description": "在 tests/ 下补充示例功能的单元测试",
+                "kind": "test",
+                "depends_on": ["t1"],
+                "files_hint": ["tests/"],
+                "write_scope": ["tests/"],
+                "acceptance_criteria": ["cargo test 全部通过"],
+                "verify_commands": ["cargo test"]
+            },
+            {
+                "id": "t4",
+                "title": "更新文档",
+                "description": "在 README.md 中说明新增示例功能的用法",
+                "kind": "docs",
+                "depends_on": ["t2", "t3"],
+                "files_hint": ["README.md"],
+                "write_scope": ["README.md"],
+                "acceptance_criteria": ["文档清晰说明新功能"],
+                "verify_commands": []
+            }
+        ]
+    })
+}
+
+fn build_openai_planner_chunks(argument_text: &str) -> Vec<String> {
+    let mut chunks = vec![
+        sse_data(json!({
+            "choices": [{"index": 0, "delta": {"role": "assistant", "content": "我先拆解任务。"}}]
+        })),
+        sse_data(json!({
+            "choices": [{"index": 0, "delta": {"tool_calls": [{
+                "index": 0,
+                "id": "call_plan_demo",
+                "type": "function",
+                "function": {"name": "submit_plan", "arguments": ""}
+            }]}}]
+        })),
+    ];
+    let parts = split_text(argument_text, (argument_text.chars().count() / 2).max(1));
+    for part in &parts {
+        chunks.push(sse_data(json!({
+            "choices": [{"index": 0, "delta": {"tool_calls": [{
+                "index": 0,
+                "function": {"arguments": part}
+            }]}}]
+        })));
+    }
+    chunks.push(sse_data(json!({
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]
+    })));
+    chunks.push(sse_data(json!({
+        "choices": [],
+        "usage": {"prompt_tokens": 320, "completion_tokens": 180}
+    })));
+    chunks.push("data: [DONE]\n\n".to_string());
+    chunks
+}
+
+fn build_anthropic_planner_chunks(argument_text: &str) -> Vec<String> {
+    let mut chunks = Vec::new();
+    chunks.push(sse_event(
+        "message_start",
+        json!({
+            "type": "message_start",
+            "message": {
+                "id": "msg_plan_demo",
+                "type": "message",
+                "role": "assistant",
+                "content": [],
+                "model": "mock-claude",
+                "stop_reason": null,
+                "stop_sequence": null,
+                "usage": {"input_tokens": 340, "output_tokens": 1}
+            }
+        }),
+    ));
+    chunks.push(sse_event(
+        "content_block_start",
+        json!({
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {
+                "type": "tool_use",
+                "id": "toolu_plan_demo",
+                "name": "submit_plan",
+                "input": {}
+            }
+        }),
+    ));
+    let parts = split_text(argument_text, (argument_text.chars().count() / 2).max(1));
+    for part in &parts {
+        chunks.push(sse_event(
+            "content_block_delta",
+            json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "input_json_delta", "partial_json": part}
+            }),
+        ));
+    }
+    chunks.push(sse_event(
+        "content_block_stop",
+        json!({"type": "content_block_stop", "index": 0}),
+    ));
+    chunks.push(sse_event(
+        "message_delta",
+        json!({
+            "type": "message_delta",
+            "delta": {"stop_reason": "tool_use", "stop_sequence": null},
+            "usage": {"output_tokens": 190}
+        }),
+    ));
+    chunks.push(sse_event("message_stop", json!({"type": "message_stop"})));
+    chunks
 }
 
 fn plan_step(step: usize) -> (&'static str, Option<(&'static str, Value)>, &'static str) {

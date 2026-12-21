@@ -69,6 +69,17 @@ pub fn config_file_path(home_dir: &Path) -> PathBuf {
     home_dir.join("config.toml")
 }
 
+/// 缺少 API Key 时面向用户的中文提示
+pub fn missing_api_key_message(provider: ProviderKind) -> String {
+    let specific = match provider {
+        ProviderKind::OpenAi => "OPENAI_API_KEY",
+        ProviderKind::Anthropic => "ANTHROPIC_API_KEY",
+    };
+    format!(
+        "缺少 API Key：请通过 --api-key、环境变量 QIHIVE_API_KEY（或 {specific}）或配置文件 ~/.qihive/config.toml 中的 api_key 提供。"
+    )
+}
+
 /// 读取配置文件；文件不存在时返回默认配置
 pub fn load_file_config(path: &Path) -> AppResult<FileConfig> {
     if !path.exists() {

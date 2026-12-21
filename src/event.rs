@@ -3,10 +3,13 @@
 //! TUI、`--print` 输出、测试与未来的集群调度器都通过这组事件观察 Agent 运行，
 //! 不需要了解 Provider 或工具的内部细节。
 
+use serde::{Deserialize, Serialize};
+
 use crate::provider::Usage;
 
 /// 一轮用户请求的结束原因
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum FinishReason {
     /// 模型不再调用工具，正常结束
     Completed,
@@ -34,7 +37,7 @@ impl FinishReason {
 }
 
 /// `run_turn` 的最终结果
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentOutcome {
     pub reason: FinishReason,
     /// 本轮消耗的模型调用次数
@@ -57,7 +60,7 @@ impl AgentOutcome {
 }
 
 /// Agent 运行期间产生的事件
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum AgentEvent {
     /// 收到用户输入
     UserMessage { content: String },

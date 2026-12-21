@@ -54,6 +54,12 @@ pub fn build_request_body(model: &str, request: &ChatRequest) -> Value {
             .collect();
         body["tools"] = Value::Array(tools);
     }
+    if let Some(choice) = &request.tool_choice {
+        body["tool_choice"] = json!({
+            "type": "function",
+            "function": {"name": choice.name},
+        });
+    }
     body
 }
 
@@ -443,6 +449,9 @@ mod tests {
                 parameters: json!({"type": "object"}),
             }],
             max_output_tokens: 1024,
+            tool_choice: Some(crate::provider::ToolChoice {
+                name: "read_file".into(),
+            }),
         };
         let body = build_request_body("test-model", &request);
         assert_eq!(body["model"], "test-model");
@@ -455,6 +464,8 @@ mod tests {
         );
         assert_eq!(body["messages"][3]["tool_call_id"], "call_1");
         assert_eq!(body["tools"][0]["function"]["name"], "read_file");
+        assert_eq!(body["tool_choice"]["type"], "function");
+        assert_eq!(body["tool_choice"]["function"]["name"], "read_file");
         assert_eq!(
             endpoint_url("http://127.0.0.1:8080/v1/"),
             "http://127.0.0.1:8080/v1/chat/completions"

@@ -1,19 +1,20 @@
 //! Qihive 二进制入口：解析参数、加载配置、会话与 Provider，分发到 TUI 或 --print 模式。
 
 use std::io::{IsTerminal, Read};
-use std::path::Path;
 use std::sync::Arc;
 
 use clap::Parser;
 
 use qihive::agent::{AgentConfig, ApprovalHandle, PermissionMode, SingleAgent};
-use qihive::cli::Cli;
+use qihive::cli::{Cli, Commands};
 use qihive::config::{
-    config_file_path, load_file_config, process_env_map, resolve_config, AppConfig,
+    config_file_path, load_file_config, missing_api_key_message, process_env_map, resolve_config,
+    AppConfig,
 };
 use qihive::error::{AppError, AppResult};
+use qihive::plan_command::run_plan_command;
 use qihive::print::run_print;
-use qihive::provider::{build_http_client, create_provider, ProviderKind};
+use qihive::provider::{build_http_client, create_provider};
 use qihive::session::{format_session_list, list_sessions, Session};
 use qihive::tools::ToolRegistry;
 use qihive::tui::run_tui;
@@ -35,6 +36,9 @@ async fn main() {
 async fn run() -> AppResult<i32> {
     let cli = Cli::parse();
     let home = qihive_home();
+    if let Some(Commands::Plan(args)) = &cli.command {
+        return run_plan_command(args, &cli, &home).await;
+    }
     if cli.list_sessions {
         let summaries = list_sessions(&home)?;
         println!("{}", format_session_list(&summaries));
@@ -60,7 +64,7 @@ async fn launch(config: AppConfig) -> AppResult<i32> {
         .api_key
         .clone()
         .filter(|key| !key.trim().is_empty())
-        .ok_or_else(|| AppError::msg(api_key_hint(config.provider)))?;
+        .ok_or_else(|| AppError::msg(missing_api_key_message(config.provider)))?;
     let client = build_http_client().map_err(AppError::msg)?;
     let provider = create_provider(
         client,
@@ -169,15 +173,4 @@ fn collect_print_prompt(args: &[String]) -> AppResult<String> {
         return Err(AppError::msg("标准输入为空，--print 模式需要非空提示词。"));
     }
     Ok(trimmed.to_string())
-}
-
-fn api_key_hint(provider: ProviderKind) -> String {
-    let specific = match provider {
-        ProviderKind::OpenAi => "OPENAI_API_KEY",
-        ProviderKind::Anthropic => "ANTHROPIC_API_KEY",
-    };
-    let config_path = Path::new("~/.qihive/config.toml").display();
-    format!(
-        "缺少 API Key：请通过 --api-key、环境变量 QIHIVE_API_KEY（或 {specific}）或配置文件 {config_path} 中的 api_key 提供。"
-    )
 }

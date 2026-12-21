@@ -8,7 +8,8 @@ pub mod transport;
 pub mod types;
 
 pub use types::{
-    ChatMessage, ChatRequest, ProviderKind, Role, StreamEvent, ToolCall, ToolDefinition, Usage,
+    ChatMessage, ChatRequest, ProviderKind, Role, StreamEvent, ToolCall, ToolChoice,
+    ToolDefinition, Usage,
 };
 
 use std::pin::Pin;

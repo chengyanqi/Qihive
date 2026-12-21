@@ -148,6 +148,13 @@ impl Usage {
     }
 }
 
+/// 强制模型调用指定工具的指令（M1 Planner 结构化输出使用）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolChoice {
+    /// 必须调用的工具名
+    pub name: String,
+}
+
 /// 发给 Provider 的一次流式请求
 #[derive(Debug, Clone)]
 pub struct ChatRequest {
@@ -159,6 +166,8 @@ pub struct ChatRequest {
     pub tools: Vec<ToolDefinition>,
     /// 单次回复最大输出 token（Anthropic 必填）
     pub max_output_tokens: u32,
+    /// 可选的强制工具调用指令
+    pub tool_choice: Option<ToolChoice>,
 }
 
 /// Provider 层统一流式事件

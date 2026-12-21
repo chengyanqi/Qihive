@@ -4,7 +4,7 @@
 
 **Qihive** 是继 Qimoor 之后的新项目：`Qi` 前缀沿用 Qimoor，`hive` = 蜂巢，寓意**个体轻量、分工协作、高并发集群**。
 
-当前版本完成 **M0：Rust CLI/TUI 单 Agent 内核骨架**——单个编码 Agent 可以在终端中流式对话，安全地读写文件、搜索代码、执行命令，并持久化会话；多 Agent 集群调度、worktree 隔离与 Verifier 属于 M1，本轮只预留扩展点。
+当前版本完成 **M0：Rust CLI/TUI 单 Agent 内核骨架**，并已实现 **M1.0：Planner + DAG 规划骨架**（`qihive plan`：结构化任务拆解、本地校验、修复重试与回退）。单个编码 Agent 可以在终端中流式对话，安全地读写文件、搜索代码、执行命令，并持久化会话；多 Agent 并发调度、worktree 隔离与 Verifier 将在后续 M1 里程碑实现，完整设计见 [docs/m1-design.md](docs/m1-design.md)。
 
 ---
 
@@ -21,7 +21,8 @@
 - **会话持久化**：JSONL 追加写入 `~/.qihive/sessions/<id>/events.jsonl`，支持 `--resume` 恢复上下文与 `--list-sessions` 查看列表。
 - **TUI**：ratatui + crossterm，流式文本边收边渲染、工具卡片折叠/展开、状态栏显示协议/模型/轮次/Token/目录，支持多行输入、滚动与快捷键。
 - **保护机制**：Ctrl+C / Esc 取消、最大模型轮数、单轮 token 预算。
-- **测试齐全**：69 个测试覆盖 SSE 拆包、双协议 HTTP 流式解析与重试、Agent 工具循环、权限与取消、工具安全、配置优先级、TUI 渲染等。
+- **M1.0 任务规划骨架**：`qihive plan "<任务>"` 强制调用 `submit_plan` 工具生成结构化 DAG 计划，本地校验字段/路径/依赖环/写入范围/校验命令策略，失败时修复重试一次并支持单任务回退或中止；支持 `--plan-file` 严格校验本地计划与 `--json` 输出。
+- **测试齐全**：114 个测试覆盖 SSE 拆包、双协议 HTTP 流式解析与重试、Agent 工具循环、权限与取消、工具安全、配置优先级、TUI 渲染、DAG/Planner 校验与回退、`qihive plan` CLI 等。
 
 ---
 
@@ -96,12 +97,19 @@ qihive/
 │   │   ├── render.rs            # ratatui 绘制（对话、输入框、状态栏、弹窗）
 │   │   └── text.rs              # 中文宽字符换行与输入光标定位
 │   └── cluster/
-│       └── mod.rs               # M1 调度器 / Verifier / WorkerSpec 预留接口
+│       ├── mod.rs               # M1 集群模块导出
+│       ├── model.rs             # Task/Plan/TaskStatus/WorkerSpec/ClusterEvent/VerificationResult 等数据模型
+│       ├── dag.rs               # DAG 校验、拓扑分层、就绪计算、下游传播、写入范围冲突检测
+│       ├── planner.rs           # Planner（submit_plan 工具调用 + 校验 + 修复重试 + 回退）与仓库上下文收集
+│       └── scheduler.rs         # DAG 调度纯状态机骨架（M1.0；M1.1 接入异步 Worker）
+├── plan_command.rs              # qihive plan 子命令输出与退出码
 └── tests/
     ├── agent_loop.rs            # Agent 循环、权限、取消、预算、会话恢复
     ├── tools.rs                 # 工具行为、路径越界、Shell 超时与截断
-    ├── provider_http.rs         # 本地 mock HTTP 服务器验证 SSE、请求头与重试
-    └── config_priority.rs       # 配置优先级
+    ├── provider_http.rs         # 本地 mock HTTP 服务器验证 SSE、请求头、重试与 Planner tool_choice
+    ├── config_priority.rs       # 配置优先级
+    ├── planner.rs               # Planner 工具调用、修复重试、回退、plan-file 与 git 上下文收集
+    └── cli_plan.rs              # qihive plan CLI：--plan-file、JSON/人类可读输出、退出码
 ```
 
 ---
@@ -150,9 +158,33 @@ qihive --provider anthropic --model claude-sonnet-4-5 --print "解释 src/main.r
 # 6. 查看 / 恢复会话
 qihive --list-sessions
 qihive --resume 20261221-023131-9e38
+
+# 7. M1.0 任务规划（只生成并校验 DAG 计划，不创建 worktree、不执行 Worker）
+qihive plan "为项目添加用户登录功能" --agents 3
+
+# 8. 直接校验本地计划文件（严格校验，不回退）
+qihive plan --plan-file plan.json --json
 ```
 
 > `--print` 默认**拒绝**需要确认的 `write_file` / `edit_file` / `run_shell`，不会挂起等待输入；需要自动执行时显式加 `--yolo`。请只在可信提示词与可信工作目录下使用 `--yolo`。
+
+### `qihive plan`（M1.0）
+
+`qihive plan` 在当前 git 仓库上下文中调用 Planner：模型必须通过 `submit_plan` 工具提交符合 JSON Schema 的计划；若网关不支持 `tool_choice` 会自动回退为文本 JSON 模式；本地对字段、任务 ID、DAG（环/悬空依赖/重复依赖/深度）、路径、校验命令策略（默认安全白名单 + 危险命令黑名单）进行严格校验，并将写范围重叠转为警告。校验失败会附带错误列表让模型修复一次（最多 2 次规划尝试），仍失败时默认降级为单任务（`--planner-fallback single-task`）或中止（`abort`）。
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `--agents <N>` | `3` | 写入规划上下文的并行 Worker 上限（1～16） |
+| `--max-tasks <N>` | `12` | 计划最大任务数（1～32） |
+| `--plan-file <PATH>` | 无 | 跳过模型规划，严格校验本地计划 JSON（兼容 `qihive plan --json` 输出，含 `metadata` 时会忽略旧元数据并重新校验）；校验失败退出码 4，不回退 |
+| `--planner-fallback <single-task\|abort>` | `single-task` | 两次规划尝试均失败后的策略 |
+| `--allow-planner-commands` | 关 | 允许默认白名单之外的校验命令（仍拒绝高风险命令与 shell 控制符） |
+| `--verify-command <CMD>` | 可重复 | 额外允许的完整校验命令 |
+| `--plan-hint <TEXT>` | 无 | 给 Planner 的补充约束 |
+| `--json` | 关 | stdout 输出完整 Plan JSON（含 `metadata.warnings`） |
+| `--provider / --model / --base-url / --api-key / --cwd` | 沿用配置链 | 与 M0 相同的配置优先级 |
+
+退出码：`0` 规划成功（含单任务回退，回退信息在输出/警告中标注）；`1` 配置、网络、鉴权、读取文件或 git 上下文错误；`4` 计划校验失败且策略为 `abort` 或 `--plan-file` 校验失败。
 
 ### 使用本地 mock 网关验证完整流程
 
@@ -168,9 +200,13 @@ cargo run --example mock_gateway -- anthropic 18080
 qihive --provider openai --model mock-model \
   --base-url http://127.0.0.1:18080/v1 --api-key mock-key \
   --print --yolo "请演示读写文件并执行命令"
+
+# 也可以验证 M1.0 规划（mock 网关会自动识别 submit_plan 工具并返回演示 DAG）
+qihive plan "为 Demo 添加登录功能" --provider openai --model mock-model \
+  --base-url http://127.0.0.1:18080/v1 --api-key mock-key
 ```
 
-预期：`qihive-demo.txt` 被创建并编辑为 `你好, Qihive!`，stdout 实时输出最终答复，stderr 依次打印 5 次工具调用状态。
+预期：`qihive-demo.txt` 被创建并编辑为 `你好, Qihive!`，stdout 实时输出最终答复，stderr 依次打印 5 次工具调用状态；`qihive plan` 输出 4 个任务（t1 → t2/t3 → t4）的 DAG 摘要与拓扑分层。
 
 ---
 
@@ -387,15 +423,17 @@ cargo test
 cargo build --release
 ```
 
-当前覆盖（共 **69** 个测试，全部通过）：
+当前覆盖（共 **114** 个测试，全部通过）：
 
 | 测试文件 | 数量 | 覆盖内容 |
 | --- | --- | --- |
-| `src/**` 单元测试 | 41 | SSE 拆包（CRLF、UTF-8 拆包、多事件、`finish`）、OpenAI/Anthropic 请求编码与解码、配置优先级、路径解析、会话 JSONL（含尾部损坏修复）、`ApprovalHandle`、输入排版、TUI 渲染（`TestBackend`）与状态归并 |
+| `src/**` 单元测试 | 69 | M0 既有测试 + M1.0 数据模型序列化、DAG 校验/环/深度/就绪/写范围冲突、调度状态机骨架、Planner Schema 校验/路径/命令策略/修复逻辑、plan 输出格式 |
 | `tests/agent_loop.rs` | 12 | 完整工具循环与事件、自动/拒绝/交互权限、`AllowSession`、流式中取消、工具调用中取消与历史修复、最大轮数、Token 预算、流式错误、非法参数、会话持久化与续聊、单轮多工具调用 |
 | `tests/tools.rs` | 9 | 读写编辑列表搜索全流程、CRLF 兼容、路径越界拒绝、未知工具与非法参数、Shell 输出/非零退出/超时/取消/截断 |
-| `tests/provider_http.rs` | 5 | 本地 mock HTTP 服务器验证 OpenAI 与 Anthropic 真实 HTTP 流式请求头/请求体/拆包解析、500 重试一次成功、503 重试后中文错误、401 不重试与中文提示 |
+| `tests/provider_http.rs` | 6 | 本地 mock HTTP 服务器验证 OpenAI 与 Anthropic 真实 HTTP 流式请求头/请求体/拆包解析、500 重试一次成功、503 重试后中文错误、401 不重试与中文提示、Planner 强制 `tool_choice` 请求 |
 | `tests/config_priority.rs` | 2 | 命令行 > 环境变量 > 配置文件 > 默认值；无配置文件回退默认 |
+| `tests/planner.rs` | 10 | 脚本化 mock Provider：强制 `submit_plan` 拆解、校验失败修复重试、两次失败单任务回退、`abort` 策略、`tool_choice` 不支持时文本 JSON 回退、鉴权错误不重试、`--plan-file` 严格校验与 metadata 兼容、git 仓库上下文收集 |
+| `tests/cli_plan.rs` | 6 | `qihive plan --plan-file` 的 JSON/人类可读输出、非法计划退出码 4、校验命令警告、缺少提示词错误、帮助信息 |
 
 ### Windows 实机验证（release 二进制 + 本地 mock 网关）
 
@@ -406,10 +444,11 @@ cargo build --release
 - Anthropic Messages 协议：同样完成上述全流程。
 - `--resume <session-id>`：恢复 10 条历史消息后继续对话，新请求包含完整上下文，会话文件追加到 12 条消息。
 - 未配置 API Key 时输出中文提示并以退出码 1 结束。
+- M1.0 规划：`qihive plan` 在临时 git 仓库中分别通过 OpenAI 与 Anthropic 协议的 mock 网关生成 4 任务 DAG 计划，输出任务列表、依赖与拓扑分层；`--json` 输出可被 `--plan-file` 重新严格校验。
 
 ---
 
-## 十二、M0 已完成项与 M1 规划
+## 十二、M0 / M1.0 已完成项与后续规划
 
 ### M0 已完成
 
@@ -424,7 +463,19 @@ cargo build --release
 - [x] 单元 / 集成测试、mock 网关示例、Windows `--print` 端到端实测
 - [x] README 与 `docs/architecture.md`
 
-### 已知限制（M0 范围）
+### M1.0 已完成
+
+- [x] 集群数据模型：`Task` / `TaskKind` / `Plan` / `PlanMetadata` / `TaskStatus` / `WorkerSpec` / `VerificationResult` / `ClusterEvent` / `RunSummary`（可序列化，为 M1.1 事件总线与持久化打底）
+- [x] DAG 骨架：重复 ID、自依赖、悬空依赖、重复依赖、环路径、深度上限校验；拓扑排序与分层；`ready_tasks`；下游传播；写入范围前缀重叠检测
+- [x] 调度状态机骨架：`DagSchedule` 状态迁移、就绪刷新、并发槽位选择、失败跳过下游、返工迁移、取消
+- [x] Provider 强制工具调用：`ChatRequest.tool_choice` 的 OpenAI 与 Anthropic 请求编码及测试
+- [x] Planner 拆解协议：`submit_plan` 工具与完整 JSON Schema；强制工具调用；网关不支持时自动回退文本 JSON；失败修复重试一次；单任务降级 / `abort`；`--plan-file` 严格校验
+- [x] 本地校验：字段、ID 正则、DAG、相对路径安全、验收标准、尝试次数、优先级、校验命令白名单/黑名单、写范围冲突警告
+- [x] 仓库上下文收集：git 仓库/基线/分支/dirty 检测、受限文件树、关键文件摘录、按清单文件探测测试命令
+- [x] `qihive plan` CLI：`--agents`、`--max-tasks`、`--plan-file`、`--planner-fallback`、`--allow-planner-commands`、`--verify-command`、`--plan-hint`、`--json`
+- [x] 单元 / 集成 / CLI / HTTP mock 测试覆盖，Windows release 二进制双协议实机验证
+
+### 已知限制（M0 / M1.0 范围）
 
 - `run_shell` 仅终止直接 Shell 进程，超时/取消时由 Shell 再派生的孙进程可能残留；它也不是 OS 级沙箱。
 - `Shift+Enter` 依赖终端上报修饰键，部分终端需使用 `Alt+Enter` / `Ctrl+J` 替代。
@@ -433,14 +484,14 @@ cargo build --release
 - 会话统一存放在 `~/.qihive/sessions`，尚未按项目目录分桶；`--resume` 沿用当前启动参数中的 provider/model/cwd。
 - TUI 目前面向单个 Agent；不支持图片多模态输入、上下文自动压缩与历史消息编辑。
 - HTTP 客户端仅设置连接超时，没有流式空闲超时；服务端建立连接后长时间不发送数据时需用户按 Esc / Ctrl+C 取消。
+- M1.0 的 `qihive plan` 只负责生成与校验计划，尚未接入 RunStore、事件总线、Worker/Worktree/Verifier；这些在 M1.1～M1.4 实现。
+- Planner 校验命令策略按整条命令前缀白名单匹配，禁止 shell 控制符（`; & | $ > <` 等），因此不支持在同一条校验命令中串联多个命令，请拆成多条 `verify_commands`。
 
-### M1 规划
+### 后续 M1 规划（详见 docs/m1-design.md）
 
-1. **集群调度器**：实现 `cluster::Scheduler`，支持任务拆分 / 依赖 DAG、并发上限、失败重试与结果汇总。
-2. **worktree 隔离**：为每个 Worker 创建独立 git worktree 与分支，复用同一 `SingleAgent` / `ToolRegistry`，结束后自动生成 diff 供合并。
-3. **独立 Verifier**：实现 `cluster::Verifier`，对 Worker 产出运行测试 / 代码审查，给出结构化 `VerificationReport` 与返工反馈。
-4. **事件总线**：基于 `AgentEvent` / `EventSink` 扩展多 Worker 事件汇聚、订阅与持久化，TUI 增加 Worker 面板与任务树。
-5. **权限与沙箱增强**：可配置规则（allow/deny 列表）、目录级白名单、命令沙箱与审计日志。
-6. **上下文与成本管理**：上下文自动压缩、模型路由、精确 token 预算与缓存。
-7. **工具生态**：MCP 接入、git 专属工具、补丁工具、后台任务管理等。
-8. **会话增强**：按项目分桶、会话搜索、`--resume` 与 worktree 绑定。
+1. **M1.1 工作区与单 Worker 调度**：git worktree 管理、`ClusterEventBus`、`RunStore`、最小单 Worker 闭环与 `qihive run --agents 1`。
+2. **M1.2 并发调度、依赖基线、预算与失败处理**：`DagScheduler` 异步化、多依赖集成基线、预算账本、取消与恢复。
+3. **M1.3 独立 Verifier 与返工闭环**：Command / LLM / Composite 校验器、`VerificationResult` 落盘、同 worktree 返工。
+4. **M1.4 持久化恢复、CLI 完整入口与 TUI 多面板**：`--resume`、`runs` / `attach` / `clean`、TUI 任务树/校验面板、完整报告与补丁。
+5. **M1.5 可选增强**：集成分支策略、模型角色分离、MCP 工具、跨平台 CI。
+6. **后续方向**：权限与沙箱增强、上下文自动压缩与成本管理、工具生态、按项目分桶的会话管理。

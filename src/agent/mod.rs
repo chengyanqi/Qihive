@@ -201,6 +201,7 @@ impl SingleAgent {
             messages: self.history.clone(),
             tools: self.tools.definitions(),
             max_output_tokens: self.config.max_output_tokens,
+            tool_choice: None,
         }
     }
 

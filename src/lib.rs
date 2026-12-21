@@ -6,6 +6,7 @@ pub mod cluster;
 pub mod config;
 pub mod error;
 pub mod event;
+pub mod plan_command;
 pub mod print;
 pub mod provider;
 pub mod session;

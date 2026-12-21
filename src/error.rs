@@ -19,6 +19,10 @@ pub enum AppError {
     /// JSON 序列化/反序列化错误
     #[error("JSON 解析失败：{0}")]
     Json(#[from] serde_json::Error),
+
+    /// 计划校验失败（CLI 通常映射为退出码 4）
+    #[error("{0}")]
+    PlanInvalid(String),
 }
 
 impl AppError {

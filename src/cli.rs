@@ -2,8 +2,9 @@
 
 use std::path::PathBuf;
 
-use clap::Parser;
+use clap::{Args, Parser, Subcommand};
 
+use crate::cluster::PlannerFallback;
 use crate::provider::ProviderKind;
 
 /// Qihive：低开销、高性能的编码 Agent 集群工具（M0 单 Agent 内核）
@@ -67,6 +68,77 @@ pub struct Cli {
     pub list_sessions: bool,
 
     /// 提示词（仅用于 --print 模式；省略时从标准输入读取）
+    #[arg(value_name = "PROMPT")]
+    pub prompt: Vec<String>,
+
+    /// 子命令（省略时默认启动单 Agent TUI 或使用 --print）
+    #[command(subcommand)]
+    pub command: Option<Commands>,
+}
+
+/// 顶层子命令
+#[derive(Debug, Clone, Subcommand)]
+pub enum Commands {
+    /// 仅执行任务规划：调用 Planner 生成并校验任务 DAG 计划（不创建 worktree、不执行 Worker）
+    Plan(PlanArgs),
+}
+
+/// `qihive plan` 参数
+#[derive(Debug, Clone, Args)]
+pub struct PlanArgs {
+    /// 模型服务协议（未指定时沿用顶层参数 / 环境变量 / 配置文件）
+    #[arg(long, value_enum, value_name = "PROVIDER")]
+    pub provider: Option<ProviderKind>,
+
+    /// 模型名称（未指定时沿用顶层参数 / 环境变量 / 配置文件）
+    #[arg(long, value_name = "MODEL")]
+    pub model: Option<String>,
+
+    /// 服务根地址
+    #[arg(long, value_name = "URL")]
+    pub base_url: Option<String>,
+
+    /// API Key
+    #[arg(long, value_name = "KEY")]
+    pub api_key: Option<String>,
+
+    /// 工作目录（须为有提交的 git 仓库，默认当前目录）
+    #[arg(long, value_name = "DIR")]
+    pub cwd: Option<PathBuf>,
+
+    /// 并行 Worker 上限（写入规划上下文；M1.0 不启动 Worker）
+    #[arg(long, default_value_t = 3, value_name = "N")]
+    pub agents: u32,
+
+    /// 计划最多包含的任务数（1～32）
+    #[arg(long, default_value_t = 12, value_name = "N")]
+    pub max_tasks: usize,
+
+    /// 直接校验本地计划 JSON 文件（跳过模型规划，严格校验且不回退）
+    #[arg(long, value_name = "PATH")]
+    pub plan_file: Option<PathBuf>,
+
+    /// Planner 两次尝试仍未通过校验时的策略
+    #[arg(long, value_enum, default_value_t = PlannerFallback::SingleTask, value_name = "MODE")]
+    pub planner_fallback: PlannerFallback,
+
+    /// 允许 Planner 提出默认白名单之外的校验命令（仍拒绝高风险命令与 shell 控制符）
+    #[arg(long)]
+    pub allow_planner_commands: bool,
+
+    /// 额外允许的校验命令（可重复指定）
+    #[arg(long = "verify-command", value_name = "CMD")]
+    pub verify_commands: Vec<String>,
+
+    /// 给 Planner 的补充约束
+    #[arg(long, value_name = "TEXT")]
+    pub plan_hint: Option<String>,
+
+    /// 以 JSON 输出校验后的完整计划（包含 metadata.warnings）
+    #[arg(long)]
+    pub json: bool,
+
+    /// 要规划的任务描述（未使用 --plan-file 时必填）
     #[arg(value_name = "PROMPT")]
     pub prompt: Vec<String>,
 }

@@ -130,6 +130,7 @@ fn sample_request() -> ChatRequest {
             parameters: json!({"type": "object", "properties": {"path": {"type": "string"}}}),
         }],
         max_output_tokens: 512,
+        tool_choice: None,
     }
 }
 
@@ -408,4 +409,80 @@ async fn test_provider_auth_error_is_chinese_and_not_retried() {
     assert!(error.0.contains("api-key"));
     assert!(error.0.contains("invalid api key"));
     assert!(!error.1);
+}
+
+#[tokio::test]
+async fn test_openai_provider_with_planner_sends_forced_tool_choice() {
+    use qihive::cluster::{LlmPlanner, PlanInput, Planner, PlannerOptions};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let captured = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
+    let captured_server = captured.clone();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let request = read_request(&mut stream).await.unwrap();
+        captured_server.lock().unwrap().push(request);
+        let plan_arguments = json!({
+            "goal": "实现登录",
+            "tasks": [{
+                "id": "login",
+                "title": "登录接口",
+                "description": "实现登录接口与请求结构",
+                "acceptance_criteria": ["cargo check 通过"],
+                "verify_commands": ["cargo check"]
+            }]
+        })
+        .to_string();
+        let chunks = vec![
+            format!(
+                "data: {}\n\n",
+                json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_plan", "type": "function", "function": {"name": "submit_plan", "arguments": ""}}]}}]})
+            ),
+            format!(
+                "data: {}\n\n",
+                json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": plan_arguments}}]}, "finish_reason": "tool_calls"}]})
+            ),
+            format!(
+                "data: {}\n\n",
+                json!({"choices": [], "usage": {"prompt_tokens": 50, "completion_tokens": 20}})
+            ),
+            "data: [DONE]\n\n".to_string(),
+        ];
+        send_sse(&mut stream, &chunks).await;
+    });
+
+    let provider = OpenAiProvider::new(
+        build_http_client().unwrap(),
+        base_url,
+        "test-key",
+        "planner-model",
+    );
+    let planner = LlmPlanner::new(Arc::new(provider), PlannerOptions::default());
+    let input = PlanInput::minimal("实现登录", 3, 12);
+    let plan = planner
+        .plan(&input)
+        .await
+        .expect("Planner 应解析出合法计划");
+    server.await.unwrap();
+
+    assert_eq!(plan.metadata.planner, "llm");
+    assert_eq!(plan.metadata.raw_attempts, 1);
+    assert_eq!(plan.tasks.len(), 1);
+    assert_eq!(plan.tasks[0].id, "login");
+    assert_eq!(plan.tasks[0].verify_commands, vec!["cargo check"]);
+
+    let requests = captured.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let body = requests[0].json();
+    assert_eq!(body["model"], "planner-model");
+    assert_eq!(body["stream"], true);
+    assert_eq!(body["tool_choice"]["type"], "function");
+    assert_eq!(body["tool_choice"]["function"]["name"], "submit_plan");
+    assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(body["tools"][0]["function"]["name"], "submit_plan");
+    let system_prompt = body["messages"][0]["content"].as_str().unwrap();
+    assert!(system_prompt.contains("submit_plan"));
+    let user_prompt = body["messages"][1]["content"].as_str().unwrap();
+    assert!(user_prompt.contains("实现登录"));
 }

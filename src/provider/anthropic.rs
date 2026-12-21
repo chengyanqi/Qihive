@@ -83,6 +83,12 @@ pub fn build_request_body(model: &str, request: &ChatRequest) -> Value {
             .collect();
         body["tools"] = Value::Array(tools);
     }
+    if let Some(choice) = &request.tool_choice {
+        body["tool_choice"] = json!({
+            "type": "tool",
+            "name": choice.name,
+        });
+    }
     body
 }
 
@@ -572,6 +578,9 @@ mod tests {
                 parameters: json!({"type": "object"}),
             }],
             max_output_tokens: 2048,
+            tool_choice: Some(crate::provider::ToolChoice {
+                name: "read_file".into(),
+            }),
         };
         let body = build_request_body("claude-test", &request);
         assert_eq!(body["max_tokens"], 2048);
@@ -583,6 +592,8 @@ mod tests {
         assert_eq!(body["messages"][2]["content"][1]["is_error"], true);
         assert_eq!(body["messages"][3]["role"], "user");
         assert_eq!(body["tools"][0]["input_schema"]["type"], "object");
+        assert_eq!(body["tool_choice"]["type"], "tool");
+        assert_eq!(body["tool_choice"]["name"], "read_file");
         assert_eq!(
             endpoint_url("https://api.anthropic.com/v1/"),
             "https://api.anthropic.com/v1/messages"
