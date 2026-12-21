@@ -32,7 +32,7 @@ pub use event::{
 };
 pub use model::*;
 pub use planner::*;
-pub use scheduler::{DagSchedule, DagScheduler, ScheduleError};
+pub use scheduler::{DagSchedule, DagScheduler, ScheduleError, TaskCancelRegistry};
 pub use shell_policy::{
     build_worker_shell_policy, build_worker_tool_registry, GuardedShellTool, WorkerShellPolicy,
 };

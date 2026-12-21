@@ -1,5 +1,6 @@
 //! TUI 入口：终端初始化/恢复、输入线程、Agent 工作任务与事件循环。
 
+pub mod cluster;
 pub mod render;
 pub mod state;
 pub mod text;

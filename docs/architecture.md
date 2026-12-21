@@ -400,3 +400,17 @@ M1 不需要修改 `Provider`、`Tool` 与 `SingleAgent` 的核心循环：调�
 | 配置 | 注入环境变量闭包 + 临时 config.toml | CLI > 环境变量 > 文件 > 默认值 |
 | TUI | `AppState` 事件归并 + `TestBackend` 渲染 | 流式文本合并、工具状态、弹窗、状态栏、折叠/展开、窄终端 |
 | 端到端 | release 二进制 + `examples/mock_gateway.rs` | Windows 上 OpenAI 与 Anthropic 双协议完整流程、`--resume`、`--list-sessions`、`--help` |
+
+---
+
+## 13. M1 集群架构（M1.0–M1.4）
+
+M1 在保留 M0 单 Agent 内核与顶层 `--print`/TUI 入口的前提下，新增 `qihive plan` 与 `qihive run` 子命令及 `src/cluster/` 模块：
+
+- **规划（M1.0）**：`cluster/planner.rs` 通过强制 `submit_plan` 工具调用生成结构化 DAG 计划，本地严格校验字段、路径、依赖环、写范围与校验命令白名单/黑名单；支持文本 JSON 回退、修复重试、单任务降级或 abort；`PlanInput` 收集 git 上下文与探测校验命令；`qihive plan` 只规划不执行。
+- **工作区与持久化（M1.1）**：`cluster/worktree.rs`（`GitWorktreeManager`）负责独立 worktree/分支 `qihive/<run-id>/<task-id>`、依赖基线合并、快照提交（固定身份、禁用 hooks/签名）、diff/补丁与清理；`cluster/store.rs`（`RunStore`）负责 `runs/<run-id>/` 下 `run.json`、`plan.json`、`events.jsonl`、`tasks/<id>/task.json`、`verifications/`、`patches/`、`planner/` 的原子快照（临时文件 + `sync_all` + rename）与独占文件锁；`cluster/event.rs` 提供先持久化后广播的 `ClusterEventBus`、`WorkerEventSink`、`BusPlannerObserver`。
+- **并发调度、预算与安全（M1.2）**：`cluster/scheduler.rs` 的 `DagScheduler` 按 `--agents N` 并发调度就绪任务、写范围冲突串行化、失败重试矩阵与致命 401/403 终止；`cluster/budget.rs` 的 `BudgetLedger` 按 Run/Planner/Worker/Verifier 作用域记账并触发 70%/90%/100% 阈值、90% 软暂停与墙钟控制，支持持久化恢复与 `--extend-budget`；`cluster/shell_policy.rs` 的 `GuardedShellTool` 默认按白名单约束 Worker `run_shell`，`--allow-shell` 仍拒绝控制符/危险程序/危险 git 组合，所有放行与拒绝写入 `ShellAudit`，子进程环境剔除敏感变量。
+- **独立 Verifier 与返工（M1.3）**：`cluster/verifier.rs` 提供静态检查（diff 非空/文档放行、`git diff --check`、冲突标记）、`CommandVerifier`（任务/CLI/自动探测命令、超时与输出截录、`ShellAudit`）、`LlmVerifier`（独立会话、只读 `read_file`/`list_dir`/`grep` + `submit_verification`、严格 Schema 解析与重试、Verifier 预算记账）与 `CompositeVerifier`（`auto`/`commands`/`llm`/`none`、`degraded`/`unverified`）；Worker 快照后异步校验，`Failed` 且未耗尽时在同一 worktree/分支/会话携带失败 checks、issues 与 feedback 返工，`Error` 不消耗返工次数、重试校验一次后 `verification_error`；校验结果完整进入 `verifications/attempt-N.json`、`summary.json` 与 `report.md`。
+- **恢复、完整 CLI 与 TUI（M1.4）**：
+  - `RunSnapshot` 持久化预算与校验/Shell 选项及首次启动时间；`resume_command.rs` 实现 `resume`/`runs`/`attach`/`clean`，其中 `resume` 使用 `RunStore::open_existing` 文件锁、重建预算账本（预算不重置、告警标记不重复、90% 软限制跨 resume 保持暂停直到 `--extend-budget`）、通过 `WorktreeManager::reconcile`/`recover_lease` 对账并从分支恢复缺失 worktree；`DagScheduler::resume` 按任务快照恢复 Completed（不重跑）、Running/Cancelled（WIP 快照后返工）、Verifying（复用完整结果或重跑校验）、Reworking（沿用 feedback）等状态，事件序号续写并追加 `RunResumed`。
+  - `src/tui/cluster.rs` 提供 `ClusterAppState` 与 `draw_cluster`：顶部预算/墙钟/活跃状态栏、左侧任务 DAG、右上实时输出、右下校验/补丁/历史视图、底部事件日志、退出确认弹窗；TTY 下 `run`/`resume` 自动启用并通过 `run_tui_with_scheduler` 与调度器同进程运行；`c` 通过 `TaskCancelRegistry` 取消单任务，`C` 取消整个 Run，`Ctrl+Q`/`q` 运行中确认后协作取消并保存快照。`attach` 以只读方式回放历史事件。

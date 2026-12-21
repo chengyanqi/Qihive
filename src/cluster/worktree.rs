@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use super::model::{RunMeta, Task, TaskId};
+use super::model::{RunMeta, Task, TaskId, TaskSnapshot};
 
 /// worktree 管理器错误
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -122,7 +122,18 @@ pub struct CleanupOutcome {
     pub branch_kept: bool,
 }
 
-/// worktree 管理抽象（测试可注入 mock，M1.2+ 可扩展对账/恢复）
+/// 恢复前 worktree/分支对账报告
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReconcileReport {
+    pub task_id: TaskId,
+    pub branch: String,
+    pub branch_exists: bool,
+    pub worktree_exists: bool,
+    pub worktree_registered: bool,
+    pub warnings: Vec<String>,
+}
+
+/// worktree 管理抽象（测试可注入 mock，M1.4 起支持对账与恢复）
 pub trait WorktreeManager: Send + Sync {
     /// 为任务创建 worktree 与分支，并按依赖解析有效基线
     fn prepare(
@@ -148,6 +159,18 @@ pub trait WorktreeManager: Send + Sync {
         lease: &WorktreeLease,
         policy: CleanupPolicy,
     ) -> Result<CleanupOutcome, WorktreeError>;
+
+    /// 尝试从已有 worktree 或分支恢复任务租约；worktree 缺失但分支存在时重建 worktree。
+    /// 返回 `Ok(None)` 表示 worktree 与分支均不存在，需要重新准备。
+    fn recover_lease(
+        &self,
+        run: &RunMeta,
+        task: &Task,
+        snapshot: &TaskSnapshot,
+    ) -> Result<Option<WorktreeLease>, WorktreeError>;
+
+    /// 对账 Run 的分支与 worktree 状态（只读检查，不自动强删锁文件等）。
+    fn reconcile(&self, run: &RunMeta, tasks: &[TaskSnapshot]) -> Vec<ReconcileReport>;
 }
 
 /// 基于本机 `git` 命令的 WorktreeManager 实现
@@ -196,6 +219,70 @@ impl GitWorktreeManager {
     /// 任务 worktree 路径
     pub fn worktree_path(&self, run_id: &str, task_id: &str) -> PathBuf {
         self.worktrees_root.join(run_id).join(task_id)
+    }
+
+    /// 记录 git 当前登记的 worktree 路径列表（用于恢复对账）
+    fn registered_worktrees(&self, repo_root: &Path) -> Vec<PathBuf> {
+        let Ok(output) = self.git(repo_root, &["worktree", "list", "--porcelain"]) else {
+            return Vec::new();
+        };
+        if !output.status.success() {
+            return Vec::new();
+        }
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| {
+                line.strip_prefix("worktree ")
+                    .map(|value| PathBuf::from(value.trim()))
+            })
+            .collect()
+    }
+
+    /// 清理指定任务残留的 worktree（保留分支与补丁），供 `qihive clean` 使用
+    pub fn cleanup_task_worktree(
+        &self,
+        run: &RunMeta,
+        snapshot: &TaskSnapshot,
+    ) -> Result<CleanupOutcome, WorktreeError> {
+        let branch = snapshot
+            .branch
+            .clone()
+            .unwrap_or_else(|| Self::branch_name(&run.run_id, &snapshot.task_id));
+        let path = snapshot
+            .worktree
+            .as_ref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.worktree_path(&run.run_id, &snapshot.task_id));
+        let lease = WorktreeLease {
+            task_id: snapshot.task_id.clone(),
+            repo_root: PathBuf::from(&run.repo_root),
+            path,
+            branch,
+            base_commit: snapshot
+                .base_commit
+                .clone()
+                .unwrap_or_else(|| run.base_commit.clone()),
+            run_base_commit: snapshot
+                .run_base_commit
+                .clone()
+                .unwrap_or_else(|| run.base_commit.clone()),
+        };
+        <Self as WorktreeManager>::cleanup(self, &lease, CleanupPolicy::Remove)
+    }
+
+    /// 清理 worktree 元数据中已失效的条目
+    pub fn prune_worktrees(&self, repo_root: &Path) -> Result<(), WorktreeError> {
+        if !repo_root.is_dir() {
+            return Ok(());
+        }
+        let output = self.git(repo_root, &["worktree", "prune"])?;
+        if !output.status.success() {
+            return Err(WorktreeError::Git {
+                context: "执行 git worktree prune".to_string(),
+                stderr: stderr_summary(&output),
+            });
+        }
+        Ok(())
     }
 
     fn git(&self, cwd: &Path, args: &[&str]) -> Result<Output, WorktreeError> {
@@ -446,6 +533,153 @@ impl WorktreeManager for GitWorktreeManager {
             branch_kept: true,
         })
     }
+
+    fn recover_lease(
+        &self,
+        run: &RunMeta,
+        task: &Task,
+        snapshot: &TaskSnapshot,
+    ) -> Result<Option<WorktreeLease>, WorktreeError> {
+        let repo_root = PathBuf::from(&run.repo_root);
+        if !repo_root.is_dir() {
+            return Err(WorktreeError::Io(format!(
+                "仓库根目录不存在：{}",
+                repo_root.display()
+            )));
+        }
+        let branch = snapshot
+            .branch
+            .clone()
+            .unwrap_or_else(|| Self::branch_name(&run.run_id, &task.id));
+        let path = snapshot
+            .worktree
+            .as_ref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.worktree_path(&run.run_id, &task.id));
+        let base_commit = snapshot
+            .base_commit
+            .clone()
+            .or_else(|| snapshot.run_base_commit.clone())
+            .unwrap_or_else(|| run.base_commit.clone());
+        let run_base_commit = snapshot
+            .run_base_commit
+            .clone()
+            .unwrap_or_else(|| run.base_commit.clone());
+        if path.is_dir() {
+            return Ok(Some(WorktreeLease {
+                task_id: task.id.clone(),
+                repo_root,
+                path,
+                branch,
+                base_commit,
+                run_base_commit,
+            }));
+        }
+        let branch_ref = format!("refs/heads/{branch}");
+        let branch_exists = self
+            .git(
+                &repo_root,
+                &["show-ref", "--verify", "--quiet", &branch_ref],
+            )?
+            .status
+            .success();
+        if !branch_exists {
+            return Ok(None);
+        }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|err| {
+                WorktreeError::Io(format!(
+                    "创建 worktree 父目录失败（{}）：{err}",
+                    parent.display()
+                ))
+            })?;
+        }
+        // 清理可能残留的 worktree 元数据后再从已有分支重建工作区
+        let _ = self.git(&repo_root, &["worktree", "prune"]);
+        let path_text = path.to_string_lossy().into_owned();
+        let added = self.git(&repo_root, &["worktree", "add", &path_text, &branch])?;
+        if !added.status.success() {
+            return Err(WorktreeError::Git {
+                context: format!("从已有分支恢复 worktree（分支 {branch}）"),
+                stderr: stderr_summary(&added),
+            });
+        }
+        Ok(Some(WorktreeLease {
+            task_id: task.id.clone(),
+            repo_root,
+            path,
+            branch,
+            base_commit,
+            run_base_commit,
+        }))
+    }
+
+    fn reconcile(&self, run: &RunMeta, tasks: &[TaskSnapshot]) -> Vec<ReconcileReport> {
+        let repo_root = PathBuf::from(&run.repo_root);
+        let registered = self.registered_worktrees(&repo_root);
+        let mut reports = Vec::new();
+        for snapshot in tasks {
+            let branch = snapshot
+                .branch
+                .clone()
+                .unwrap_or_else(|| Self::branch_name(&run.run_id, &snapshot.task_id));
+            let path = snapshot
+                .worktree
+                .as_ref()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| self.worktree_path(&run.run_id, &snapshot.task_id));
+            let branch_exists = self
+                .git(
+                    &repo_root,
+                    &[
+                        "show-ref",
+                        "--verify",
+                        "--quiet",
+                        &format!("refs/heads/{branch}"),
+                    ],
+                )
+                .map(|output| output.status.success())
+                .unwrap_or(false);
+            let worktree_exists = path.is_dir();
+            let worktree_registered = registered
+                .iter()
+                .any(|entry| normalize_path(entry) == normalize_path(&path));
+            let mut warnings = Vec::new();
+            if matches!(snapshot.status, super::model::TaskStatus::Completed) && !branch_exists {
+                warnings.push(format!(
+                    "已完成任务 {} 的分支 {} 不存在（保留原结果并告警）",
+                    snapshot.task_id, branch
+                ));
+            } else if !branch_exists && !path.is_dir() {
+                warnings.push(format!(
+                    "任务 {} 的分支 {} 与 worktree 均不存在",
+                    snapshot.task_id, branch
+                ));
+            } else if !worktree_exists && branch_exists {
+                warnings.push(format!(
+                    "任务 {} 的 worktree {} 缺失，将从分支 {} 恢复",
+                    snapshot.task_id,
+                    path.display(),
+                    branch
+                ));
+            } else if worktree_exists && !worktree_registered {
+                warnings.push(format!(
+                    "任务 {} 的 worktree {} 未被 git worktree list 登记",
+                    snapshot.task_id,
+                    path.display()
+                ));
+            }
+            reports.push(ReconcileReport {
+                task_id: snapshot.task_id.clone(),
+                branch,
+                branch_exists,
+                worktree_exists,
+                worktree_registered,
+                warnings,
+            });
+        }
+        reports
+    }
 }
 
 impl GitWorktreeManager {
@@ -607,6 +841,16 @@ fn sha256_hex(bytes: &[u8]) -> String {
         let _ = write!(&mut output, "{byte:02x}");
     }
     output
+}
+
+fn normalize_path(path: &Path) -> String {
+    let text = path.to_string_lossy().replace('\\', "/");
+    let trimmed = text.trim_end_matches('/');
+    if cfg!(windows) {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 fn stderr_summary(output: &Output) -> String {

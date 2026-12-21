@@ -417,6 +417,69 @@ impl RunStore {
     }
 }
 
+/// 只读读取指定 Run 目录下的全部任务快照（不获取文件锁，供 `attach`/观察使用）
+pub fn read_tasks_from_dir(run_dir: &Path) -> AppResult<Vec<TaskSnapshot>> {
+    let tasks_dir = run_dir.join("tasks");
+    if !tasks_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut ids = Vec::new();
+    let entries = fs::read_dir(&tasks_dir).map_err(|err| {
+        AppError::msg(format!(
+            "读取 tasks 目录失败（{}）：{err}",
+            tasks_dir.display()
+        ))
+    })?;
+    for entry in entries.flatten() {
+        if entry.path().is_dir() {
+            ids.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    ids.sort();
+    let mut snapshots = Vec::new();
+    for id in ids {
+        let path = tasks_dir.join(&id).join("task.json");
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if let Ok(snapshot) = serde_json::from_str::<TaskSnapshot>(&text) {
+            snapshots.push(snapshot);
+        }
+    }
+    Ok(snapshots)
+}
+
+/// 只读读取指定 Run 目录下的 events.jsonl（容忍末尾残缺行，不获取文件锁）
+pub fn read_events_from_dir(run_dir: &Path) -> AppResult<Vec<SequencedClusterEvent>> {
+    let path = run_dir.join("events.jsonl");
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let text = fs::read_to_string(&path)
+        .map_err(|err| AppError::msg(format!("读取事件日志失败（{}）：{err}", path.display())))?;
+    let lines: Vec<&str> = text.lines().collect();
+    let last_non_empty = lines.iter().rposition(|line| !line.trim().is_empty());
+    let mut events = Vec::new();
+    for (index, raw_line) in lines.iter().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<SequencedClusterEvent>(line) {
+            Ok(event) => events.push(event),
+            Err(_) if Some(index) == last_non_empty => break,
+            Err(err) => {
+                return Err(AppError::msg(format!(
+                    "事件日志损坏（{} 第 {} 行）：{err}",
+                    path.display(),
+                    index + 1
+                )));
+            }
+        }
+    }
+    Ok(events)
+}
+
 impl Drop for RunStore {
     fn drop(&mut self) {
         let _ = FileExt::unlock(&self.lock_file);

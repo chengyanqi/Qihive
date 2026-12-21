@@ -81,8 +81,16 @@ pub struct Cli {
 pub enum Commands {
     /// 仅执行任务规划：调用 Planner 生成并校验任务 DAG 计划（不创建 worktree、不执行 Worker）
     Plan(PlanArgs),
-    /// M1.1：执行单 Worker 集群运行（Planner → worktree 隔离 Worker → 快照提交 → 报告/补丁）
+    /// 执行集群运行（Planner → worktree 隔离 Worker → Verifier/返工 → 报告/补丁）
     Run(RunArgs),
+    /// 恢复未完成/取消/预算耗尽的 Run（对账 worktree 与任务状态后继续执行）
+    Resume(ResumeArgs),
+    /// 列出历史 Run 状态
+    Runs(RunsArgs),
+    /// 只读观察已有 Run（TUI 回放事件；非 TTY 输出摘要）
+    Attach(AttachArgs),
+    /// 清理 Run 残留 worktree（默认保留分支与补丁）
+    Clean(CleanArgs),
 }
 
 /// `qihive run` 参数（M1.3 多 Worker 并发调度 + 独立 Verifier 与返工闭环）
@@ -109,8 +117,8 @@ pub struct RunArgs {
     pub cwd: Option<PathBuf>,
 
     /// Worker 并发上限（1～16，默认 3）
-    #[arg(long, default_value_t = 3, value_name = "N")]
-    pub agents: u32,
+    #[arg(long, value_name = "N")]
+    pub agents: Option<u32>,
 
     /// 计划最多包含的任务数（1～32）
     #[arg(long, default_value_t = 12, value_name = "N")]
@@ -132,9 +140,9 @@ pub struct RunArgs {
     #[arg(long = "verify-command", value_name = "CMD")]
     pub verify_commands: Vec<String>,
 
-    /// 校验模式：auto（先命令后 LLM 审查）、commands（仅命令）、llm（仅独立 LLM 审查）、none（跳过校验）
-    #[arg(long, value_enum, default_value_t = VerifyMode::Auto, value_name = "MODE")]
-    pub verify: VerifyMode,
+    /// 校验模式：auto（默认，先命令后 LLM 审查）、commands（仅命令）、llm（仅独立 LLM 审查）、none（跳过校验）
+    #[arg(long, value_enum, value_name = "MODE")]
+    pub verify: Option<VerifyMode>,
 
     /// 关闭自动探测的仓库校验命令（仅使用计划与 --verify-command 指定的命令）
     #[arg(long)]
@@ -144,9 +152,9 @@ pub struct RunArgs {
     #[arg(long, value_name = "TEXT")]
     pub plan_hint: Option<String>,
 
-    /// 每任务最大尝试次数（1～4，含首次；失败/超时后在同一 worktree 重试）
-    #[arg(long, default_value_t = 3, value_name = "N")]
-    pub max_attempts: u32,
+    /// 每任务最大尝试次数（1～4，含首次；默认 3；失败/超时后在同一 worktree 重试）
+    #[arg(long, value_name = "N")]
+    pub max_attempts: Option<u32>,
 
     /// 每次 Worker 回合最大模型调用轮数（未指定时沿用配置链默认值）
     #[arg(long, value_name = "N")]
@@ -168,7 +176,7 @@ pub struct RunArgs {
     #[arg(long, value_name = "SECS")]
     pub max_task_secs: Option<u64>,
 
-    /// 额外追加 Run token 预算（当前直接加入本次 Run 总预算；为后续 --resume 预留）
+    /// 额外追加 Run token 预算（显式追加到保存的 Run 总预算）
     #[arg(long, value_name = "TOKENS")]
     pub extend_budget: Option<u64>,
 
@@ -192,9 +200,141 @@ pub struct RunArgs {
     #[arg(long)]
     pub json: bool,
 
+    /// 恢复指定 Run ID（等价于 `qihive resume <RUN_ID>`）
+    #[arg(long, value_name = "RUN_ID")]
+    pub resume: Option<String>,
+
+    /// 跳过启动前确认/计划确认（脚本使用）
+    #[arg(long)]
+    pub yes: bool,
+
     /// 任务描述（未使用 --plan-file 时必填）
     #[arg(value_name = "PROMPT")]
     pub prompt: Vec<String>,
+}
+
+/// `qihive resume` 参数：未显式指定的选项沿用 Run 持久化配置
+#[derive(Debug, Clone, Args)]
+pub struct ResumeArgs {
+    /// 要恢复的 Run ID
+    #[arg(value_name = "RUN_ID")]
+    pub run_id: String,
+
+    /// 模型服务协议覆盖（默认沿用当前配置链）
+    #[arg(long, value_enum, value_name = "PROVIDER")]
+    pub provider: Option<ProviderKind>,
+
+    /// 模型名称覆盖
+    #[arg(long, value_name = "MODEL")]
+    pub model: Option<String>,
+
+    /// 服务根地址覆盖
+    #[arg(long, value_name = "URL")]
+    pub base_url: Option<String>,
+
+    /// API Key 覆盖
+    #[arg(long, value_name = "KEY")]
+    pub api_key: Option<String>,
+
+    /// 覆盖 Worker 并发上限（1～16）
+    #[arg(long, value_name = "N")]
+    pub agents: Option<u32>,
+
+    /// 覆盖每任务最大尝试次数（1～4）
+    #[arg(long, value_name = "N")]
+    pub max_attempts: Option<u32>,
+
+    /// 覆盖校验模式
+    #[arg(long, value_enum, value_name = "MODE")]
+    pub verify: Option<VerifyMode>,
+
+    /// 追加校验命令（可重复）
+    #[arg(long = "verify-command", value_name = "CMD")]
+    pub verify_commands: Vec<String>,
+
+    /// 关闭自动探测校验命令
+    #[arg(long)]
+    pub no_auto_verify: bool,
+
+    /// 允许 Worker 执行白名单之外的 Shell 命令
+    #[arg(long)]
+    pub allow_shell: bool,
+
+    /// 允许 Planner 提出白名单之外的校验命令
+    #[arg(long)]
+    pub allow_planner_commands: bool,
+
+    /// 显式追加 Run 总 token 预算（恢复不会清零已消耗预算）
+    #[arg(long, value_name = "TOKENS")]
+    pub extend_budget: Option<u64>,
+
+    /// 成功后也保留全部 worktree
+    #[arg(long)]
+    pub keep_worktrees: bool,
+
+    /// 非交互输出运行摘要
+    #[arg(long)]
+    pub print: bool,
+
+    /// 以 JSON 输出 RunSummary
+    #[arg(long)]
+    pub json: bool,
+}
+
+impl ResumeArgs {
+    /// 由 `qihive run --resume <RUN_ID> ...` 转换得到恢复参数
+    pub fn from_run_args(run_id: &str, args: &RunArgs) -> Self {
+        Self {
+            run_id: run_id.to_string(),
+            provider: args.provider,
+            model: args.model.clone(),
+            base_url: args.base_url.clone(),
+            api_key: args.api_key.clone(),
+            agents: args.agents,
+            max_attempts: args.max_attempts,
+            verify: args.verify,
+            verify_commands: args.verify_commands.clone(),
+            no_auto_verify: args.no_auto_verify,
+            allow_shell: args.allow_shell,
+            allow_planner_commands: args.allow_planner_commands,
+            extend_budget: args.extend_budget,
+            keep_worktrees: args.keep_worktrees,
+            print: args.print,
+            json: args.json,
+        }
+    }
+}
+
+/// `qihive runs` 参数
+#[derive(Debug, Clone, Args)]
+pub struct RunsArgs {
+    /// 以 JSON 输出 Run 列表
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// `qihive attach` 参数
+#[derive(Debug, Clone, Args)]
+pub struct AttachArgs {
+    /// 要观察的 Run ID
+    #[arg(value_name = "RUN_ID")]
+    pub run_id: String,
+
+    /// 非交互输出 Run 摘要
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// `qihive clean` 参数
+#[derive(Debug, Clone, Args)]
+pub struct CleanArgs {
+    /// 要清理的 Run ID（与 --all 二选一）
+    #[arg(value_name = "RUN_ID")]
+    pub run_id: Option<String>,
+
+    /// 清理全部 Run 的残留 worktree
+    #[arg(long)]
+    pub all: bool,
 }
 
 /// `qihive plan` 参数

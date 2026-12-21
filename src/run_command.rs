@@ -4,6 +4,8 @@
 //! Planner 用量记账）→ 创建 RunStore 与事件总线 → `DagScheduler` 并发执行任务（独立 worktree、
 //! 快照提交、失败重试、预算/墙钟控制、diff-only 校验记录、补丁导出、清理策略）→ 输出 RunSummary。
 
+use std::collections::HashMap;
+use std::io::IsTerminal;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
@@ -19,8 +21,8 @@ use crate::cluster::{
     PlanInputOptions, PlanMetadata, PlanValidationOptions, Planner, PlannerOptions, RunBudget,
     RunMeta, RunSnapshot, RunStatus, RunStore, RunSummary, SharedRunStore, Verifier,
     VerifyCommandPolicy, VerifyMode, VerifySettings, WorkerEngine, WorktreeManager,
-    DEFAULT_MAX_TASK_SECS, DEFAULT_MAX_TOKENS_PER_TASK, DEFAULT_MAX_TOTAL_TOKENS,
-    DEFAULT_MAX_WALL_SECS, MAX_TASKS_LIMIT,
+    DEFAULT_MAX_AGENTS, DEFAULT_MAX_ATTEMPTS, DEFAULT_MAX_TASK_SECS, DEFAULT_MAX_TOKENS_PER_TASK,
+    DEFAULT_MAX_TOTAL_TOKENS, DEFAULT_MAX_WALL_SECS, MAX_TASKS_LIMIT,
 };
 use crate::config::{
     config_file_path, load_file_config, missing_api_key_message, process_env_map, resolve_config,
@@ -49,10 +51,16 @@ pub async fn run_run_command(args: &RunArgs, root: &Cli, home: &Path) -> AppResu
         };
     let provider = build_worker_provider(&config)?;
     let run_meta = build_run_meta(args, &config, &plan_input);
-    let store = Arc::new(Mutex::new(RunStore::create(
-        home,
-        &RunSnapshot::new(run_meta.clone()),
-    )?));
+    let mut initial_snapshot = RunSnapshot::new(run_meta.clone());
+    initial_snapshot.budget = budget.clone();
+    initial_snapshot.started_at_unix = Some(now_unix());
+    initial_snapshot.verify_mode = effective_verify(args);
+    initial_snapshot.no_auto_verify = args.no_auto_verify;
+    initial_snapshot.verify_commands = args.verify_commands.clone();
+    initial_snapshot.allow_shell = args.allow_shell;
+    initial_snapshot.allow_planner_commands = args.allow_planner_commands;
+    initial_snapshot.keep_worktrees = args.keep_worktrees;
+    let store = Arc::new(Mutex::new(RunStore::create(home, &initial_snapshot)?));
     let bus = shared_bus(store.clone());
     emit_run_started(&bus, &run_meta, budget.max_total_tokens)?;
 
@@ -114,8 +122,9 @@ fn build_run_verifier(
     home: &Path,
     provider: Arc<dyn crate::provider::Provider>,
 ) -> Arc<dyn Verifier> {
-    let mut composite = CompositeVerifier::new(args.verify);
-    if matches!(args.verify, VerifyMode::Auto | VerifyMode::Llm) {
+    let verify_mode = effective_verify(args);
+    let mut composite = CompositeVerifier::new(verify_mode);
+    if matches!(verify_mode, VerifyMode::Auto | VerifyMode::Llm) {
         let llm = LlmVerifier::new(
             provider,
             config.provider.label(),
@@ -140,7 +149,9 @@ fn load_run_settings(args: &RunArgs, root: &Cli, home: &Path) -> AppResult<RunSe
     Ok((config, build_run_policy(args), current_dir))
 }
 
-fn build_worker_provider(config: &AppConfig) -> AppResult<Arc<dyn crate::provider::Provider>> {
+pub(crate) fn build_worker_provider(
+    config: &AppConfig,
+) -> AppResult<Arc<dyn crate::provider::Provider>> {
     let api_key = config
         .api_key
         .clone()
@@ -233,7 +244,19 @@ async fn execute_run_and_finalize(
     )
     .with_budget(ledger.clone());
     let worktrees: Arc<dyn WorktreeManager> = Arc::new(GitWorktreeManager::new(home));
-    let scheduler = DagScheduler::new(
+    let use_tui = !args.print
+        && !args.json
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal();
+    let task_cancels = if use_tui {
+        Some(Arc::new(std::sync::Mutex::new(HashMap::<
+            String,
+            CancellationToken,
+        >::new())))
+    } else {
+        None
+    };
+    let mut scheduler = DagScheduler::new(
         worker,
         worktrees,
         store.clone(),
@@ -243,6 +266,9 @@ async fn execute_run_and_finalize(
     )
     .with_verifier(verifier)
     .with_verify_settings(verify_settings);
+    if let Some(registry) = &task_cancels {
+        scheduler = scheduler.with_task_cancel_registry(registry.clone());
+    }
     let cancel = CancellationToken::new();
     let signal_token = cancel.clone();
     let signal_task = tokio::spawn(async move {
@@ -251,11 +277,37 @@ async fn execute_run_and_finalize(
         }
     });
     let plan_for_failure = plan.clone();
-    let result = scheduler.run(run_meta.clone(), plan, cancel).await;
+    let result = if use_tui {
+        let state = {
+            let guard = lock_store(&store);
+            crate::tui::cluster::ClusterAppState::from_store(&guard, &run_meta, &budget, false)
+        };
+        let scheduler = Arc::new(scheduler);
+        let cancel_for_task = cancel.clone();
+        let run_meta_for_task = run_meta.clone();
+        let plan_for_task = plan.clone();
+        let future = async move {
+            scheduler
+                .run(run_meta_for_task, plan_for_task, cancel_for_task)
+                .await
+        };
+        crate::tui::cluster::run_tui_with_scheduler(
+            state,
+            bus.clone(),
+            cancel.clone(),
+            future,
+            task_cancels,
+        )
+        .await
+    } else {
+        scheduler.run(run_meta.clone(), plan, cancel).await
+    };
     signal_task.abort();
     match result {
         Ok(summary) => {
-            print_run_output(&summary, args.json)?;
+            if !use_tui {
+                print_run_output(&summary, args.json)?;
+            }
             Ok(exit_code_for_status(summary.status))
         }
         Err(err) => {
@@ -275,11 +327,23 @@ async fn execute_run_and_finalize(
     }
 }
 
+pub(crate) fn effective_verify(args: &RunArgs) -> VerifyMode {
+    args.verify.unwrap_or(VerifyMode::Auto)
+}
+
+pub(crate) fn effective_agents(args: &RunArgs) -> u32 {
+    args.agents.unwrap_or(DEFAULT_MAX_AGENTS)
+}
+
+pub(crate) fn effective_max_attempts(args: &RunArgs) -> u32 {
+    args.max_attempts.unwrap_or(DEFAULT_MAX_ATTEMPTS)
+}
+
 fn validate_run_cli(args: &RunArgs) -> AppResult<()> {
-    if args.agents == 0 || args.agents > 16 {
+    let agents = effective_agents(args);
+    if agents == 0 || agents > 16 {
         return Err(AppError::msg(format!(
-            "--agents 必须在 1～16 之间，当前为 {}",
-            args.agents
+            "--agents 必须在 1～16 之间，当前为 {agents}"
         )));
     }
     if args.max_tasks == 0 || args.max_tasks > MAX_TASKS_LIMIT {
@@ -288,10 +352,10 @@ fn validate_run_cli(args: &RunArgs) -> AppResult<()> {
             args.max_tasks
         )));
     }
-    if args.max_attempts == 0 || args.max_attempts > 4 {
+    let max_attempts = effective_max_attempts(args);
+    if max_attempts == 0 || max_attempts > 4 {
         return Err(AppError::msg(format!(
-            "--max-attempts 必须在 1～4 之间，当前为 {}",
-            args.max_attempts
+            "--max-attempts 必须在 1～4 之间，当前为 {max_attempts}"
         )));
     }
     for command in &args.verify_commands {
@@ -312,8 +376,8 @@ fn build_run_budget(args: &RunArgs) -> AppResult<RunBudget> {
             .unwrap_or(DEFAULT_MAX_TOKENS_PER_TASK),
         max_wall_secs: args.max_wall_secs.unwrap_or(DEFAULT_MAX_WALL_SECS),
         max_task_secs: args.max_task_secs.unwrap_or(DEFAULT_MAX_TASK_SECS),
-        max_agents: args.agents,
-        max_attempts: args.max_attempts,
+        max_agents: effective_agents(args),
+        max_attempts: effective_max_attempts(args),
         ..RunBudget::default()
     };
     if let Some(extra) = args.extend_budget {
@@ -357,9 +421,9 @@ async fn prepare_plan_input(
     current_dir: &Path,
 ) -> AppResult<(Option<Plan>, PlanInput)> {
     let input_options = PlanInputOptions {
-        agents: args.agents,
+        agents: effective_agents(args),
         max_tasks: args.max_tasks,
-        max_attempts: args.max_attempts,
+        max_attempts: effective_max_attempts(args),
         verify_policy: policy.clone(),
         plan_hint: args.plan_hint.clone(),
     };
@@ -446,15 +510,15 @@ fn build_run_meta(args: &RunArgs, config: &AppConfig, input: &PlanInput) -> RunM
         working_tree_dirty: input.working_tree_dirty,
         provider: config.provider.label().to_string(),
         model: config.model.clone(),
-        agents: args.agents,
-        max_attempts: args.max_attempts,
+        agents: effective_agents(args),
+        max_attempts: effective_max_attempts(args),
         created_at: now.clone(),
         updated_at: now,
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn finalize_failed_run(
+pub(crate) fn finalize_failed_run(
     run: &RunMeta,
     store: &SharedRunStore,
     bus: &ClusterEventBus,
@@ -507,14 +571,48 @@ fn finalize_failed_run(
         let guard = lock_store(store);
         guard.write_report(&report)?;
         guard.save_summary(&summary)?;
+        let previous = guard.load_run().ok();
         let mut meta = run.clone();
         meta.updated_at = format_utc(now_unix());
-        guard.save_run(&RunSnapshot {
+        let run_snapshot = RunSnapshot {
             meta,
             status,
             total_tokens: 0,
             total_turns: 0,
-        })?;
+            budget: previous
+                .as_ref()
+                .map(|item| item.budget.clone())
+                .unwrap_or_default(),
+            started_at_unix: previous
+                .as_ref()
+                .and_then(|item| item.started_at_unix)
+                .or_else(|| Some(now_unix())),
+            verify_mode: previous
+                .as_ref()
+                .map(|item| item.verify_mode)
+                .unwrap_or_default(),
+            no_auto_verify: previous
+                .as_ref()
+                .map(|item| item.no_auto_verify)
+                .unwrap_or(false),
+            verify_commands: previous
+                .as_ref()
+                .map(|item| item.verify_commands.clone())
+                .unwrap_or_default(),
+            allow_shell: previous
+                .as_ref()
+                .map(|item| item.allow_shell)
+                .unwrap_or(false),
+            allow_planner_commands: previous
+                .as_ref()
+                .map(|item| item.allow_planner_commands)
+                .unwrap_or(false),
+            keep_worktrees: previous
+                .as_ref()
+                .map(|item| item.keep_worktrees)
+                .unwrap_or(false),
+        };
+        guard.save_run(&run_snapshot)?;
     }
     let _ = bus.emit_best_effort(ClusterEvent::RunFinished {
         summary: summary.clone(),
@@ -522,7 +620,7 @@ fn finalize_failed_run(
     Ok(summary)
 }
 
-fn print_run_output(summary: &RunSummary, json_output: bool) -> AppResult<()> {
+pub(crate) fn print_run_output(summary: &RunSummary, json_output: bool) -> AppResult<()> {
     if json_output {
         println!("{}", serde_json::to_string_pretty(summary)?);
     } else {
@@ -531,7 +629,7 @@ fn print_run_output(summary: &RunSummary, json_output: bool) -> AppResult<()> {
     Ok(())
 }
 
-fn format_run_output(summary: &RunSummary) -> String {
+pub(crate) fn format_run_output(summary: &RunSummary) -> String {
     let mut output = String::new();
     output.push_str(&format!(
         "Run {} 结束：{}（{}）\n",
@@ -597,7 +695,7 @@ fn status_code_text(status: RunStatus) -> &'static str {
     }
 }
 
-fn exit_code_for_status(status: RunStatus) -> i32 {
+pub(crate) fn exit_code_for_status(status: RunStatus) -> i32 {
     match status {
         RunStatus::Completed => 0,
         RunStatus::PartiallyCompleted => 2,

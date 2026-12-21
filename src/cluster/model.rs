@@ -7,6 +7,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use super::budget::RunBudget;
+use super::verifier::VerifyMode;
 use crate::event::{AgentEvent, AgentOutcome};
 
 /// 运行唯一标识，例如 `run-20261221-120000-a1b2`
@@ -414,7 +416,7 @@ pub struct RunMeta {
     pub updated_at: String,
 }
 
-/// run.json 的完整快照：RunMeta + 当前状态与累计用量
+/// run.json 的完整快照：RunMeta + 当前状态、累计用量与恢复所需配置
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunSnapshot {
     #[serde(flatten)]
@@ -424,6 +426,30 @@ pub struct RunSnapshot {
     pub total_tokens: u64,
     #[serde(default)]
     pub total_turns: u32,
+    /// 本次 Run 的预算配置（恢复时沿用，`--extend-budget` 是唯一显式追加方式）
+    #[serde(default)]
+    pub budget: RunBudget,
+    /// Run 首次启动的 Unix 时间戳（秒），用于跨恢复累计墙钟预算
+    #[serde(default)]
+    pub started_at_unix: Option<u64>,
+    /// 校验模式（恢复时沿用）
+    #[serde(default)]
+    pub verify_mode: VerifyMode,
+    /// 是否关闭自动探测校验命令
+    #[serde(default)]
+    pub no_auto_verify: bool,
+    /// 运行级追加校验命令
+    #[serde(default)]
+    pub verify_commands: Vec<String>,
+    /// 是否允许 Worker 执行白名单外 Shell 命令
+    #[serde(default)]
+    pub allow_shell: bool,
+    /// 是否允许 Planner 提出白名单外校验命令
+    #[serde(default)]
+    pub allow_planner_commands: bool,
+    /// 是否保留全部 worktree
+    #[serde(default)]
+    pub keep_worktrees: bool,
 }
 
 impl RunSnapshot {
@@ -434,6 +460,14 @@ impl RunSnapshot {
             status: RunStatus::Running,
             total_tokens: 0,
             total_turns: 0,
+            budget: RunBudget::default(),
+            started_at_unix: None,
+            verify_mode: VerifyMode::default(),
+            no_auto_verify: false,
+            verify_commands: Vec::new(),
+            allow_shell: false,
+            allow_planner_commands: false,
+            keep_worktrees: false,
         }
     }
 }

@@ -8,6 +8,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard};
 
+use serde::{Deserialize, Serialize};
+
 use super::model::TaskId;
 
 /// 70% 软告警阈值
@@ -35,7 +37,7 @@ pub const DEFAULT_PLANNER_OUTPUT_TOKENS: u32 = 4096;
 pub const DEFAULT_VERIFIER_MAX_TOKENS: u64 = 20_000;
 
 /// Run 预算配置（对应设计文档 `RunBudget`）
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunBudget {
     /// Run 总 token 预算（输入 + 输出，含 Planner / Worker / Verifier）
     pub max_total_tokens: u64,
@@ -205,6 +207,51 @@ impl BudgetLedger {
         self.inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// 从持久化用量恢复账本：已消耗 token 不清零，并初始化阈值标记避免重复告警
+    pub fn restore(
+        budget: RunBudget,
+        run_tokens: u64,
+        task_tokens: BTreeMap<TaskId, u64>,
+        planner_tokens: u64,
+        verifier_tokens: u64,
+    ) -> Self {
+        let run_ratio = ratio(run_tokens, budget.max_total_tokens);
+        let run_warn_70 = run_ratio >= WARN_SOFT_RATIO;
+        let run_warn_90 = run_ratio >= WARN_HARD_RATIO;
+        let run_exhausted_emitted =
+            budget.max_total_tokens > 0 && run_tokens >= budget.max_total_tokens;
+        let mut task_warn_70 = BTreeSet::new();
+        let mut task_warn_90 = BTreeSet::new();
+        let mut task_exhausted_emitted = BTreeSet::new();
+        for (task_id, used) in &task_tokens {
+            let ratio = ratio(*used, budget.max_tokens_per_task);
+            if ratio >= WARN_SOFT_RATIO {
+                task_warn_70.insert(task_id.clone());
+            }
+            if ratio >= WARN_HARD_RATIO {
+                task_warn_90.insert(task_id.clone());
+            }
+            if budget.max_tokens_per_task > 0 && *used >= budget.max_tokens_per_task {
+                task_exhausted_emitted.insert(task_id.clone());
+            }
+        }
+        Self {
+            inner: Mutex::new(LedgerInner {
+                budget,
+                run_tokens,
+                planner_tokens,
+                verifier_tokens,
+                task_tokens,
+                run_warn_70,
+                run_warn_90,
+                task_warn_70,
+                task_warn_90,
+                run_exhausted_emitted,
+                task_exhausted_emitted,
+            }),
+        }
     }
 
     /// 当前预算配置快照
@@ -554,6 +601,30 @@ mod tests {
         let other = ledger.record_usage(&BudgetScope::Worker("t2".into()), 10, 0);
         assert!(!other.task_exhausted);
         assert_eq!(other.task_used, 10);
+    }
+
+    #[test]
+    fn test_ledger_restore_preserves_usage_and_does_not_duplicate_warnings() {
+        let mut tasks = BTreeMap::new();
+        tasks.insert("t1".to_string(), 80u64);
+        tasks.insert("t2".to_string(), 20u64);
+        let ledger = BudgetLedger::restore(budget(1000, 100), 800, tasks, 50, 30);
+        assert_eq!(ledger.run_used(), 800);
+        assert_eq!(ledger.task_used("t1"), 80);
+        assert_eq!(ledger.task_used("t2"), 20);
+        assert_eq!(ledger.planner_used(), 50);
+        assert_eq!(ledger.verifier_used(), 30);
+        // 恢复后继续记账不应重复发出 70% 告警
+        let next = ledger.record_usage(&BudgetScope::Worker("t2".into()), 10, 0);
+        assert!(!next.warnings.iter().any(|warning| warning.scope == "run"));
+        assert_eq!(next.run_used, 810);
+        // 追加预算后比例下降，恢复后继续记账可重新触发软告警
+        let ledger = BudgetLedger::restore(budget(100, 100), 95, BTreeMap::new(), 0, 0);
+        assert!(!ledger.is_task_exhausted("none"));
+        ledger.extend_run_budget(100);
+        let next = ledger.record_usage(&BudgetScope::Run, 20, 0);
+        assert_eq!(next.run_used, 115);
+        assert!(!next.run_exhausted);
     }
 
     #[test]

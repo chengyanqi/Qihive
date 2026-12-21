@@ -15,6 +15,9 @@ use qihive::error::{AppError, AppResult};
 use qihive::plan_command::run_plan_command;
 use qihive::print::run_print;
 use qihive::provider::{build_http_client, create_provider};
+use qihive::resume_command::{
+    run_attach_command, run_clean_command, run_resume_command, run_runs_command,
+};
 use qihive::run_command::run_run_command;
 use qihive::session::{format_session_list, list_sessions, Session};
 use qihive::tools::ToolRegistry;
@@ -41,7 +44,23 @@ async fn run() -> AppResult<i32> {
         return run_plan_command(args, &cli, &home).await;
     }
     if let Some(Commands::Run(args)) = &cli.command {
+        if let Some(run_id) = &args.resume {
+            let resume_args = qihive::cli::ResumeArgs::from_run_args(run_id, args);
+            return run_resume_command(&resume_args, &cli, &home).await;
+        }
         return run_run_command(args, &cli, &home).await;
+    }
+    if let Some(Commands::Resume(args)) = &cli.command {
+        return run_resume_command(args, &cli, &home).await;
+    }
+    if let Some(Commands::Runs(args)) = &cli.command {
+        return run_runs_command(args, &home);
+    }
+    if let Some(Commands::Attach(args)) = &cli.command {
+        return run_attach_command(args, &home).await;
+    }
+    if let Some(Commands::Clean(args)) = &cli.command {
+        return run_clean_command(args, &home);
     }
     if cli.list_sessions {
         let summaries = list_sessions(&home)?;

@@ -5,7 +5,7 @@
 //!   `WorktreeManager`、`ClusterEventBus`、`RunStore` 与 `BudgetLedger`，实现多 Worker 并发、
 //!   写范围冲突串行化、依赖调度、失败重试、预算阈值/取消与墙钟超时。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, MutexGuard};
@@ -74,6 +74,16 @@ impl DagSchedule {
     /// 从计划构建调度状态（只校验 DAG，其余字段由 Planner 校验负责）
     pub fn from_plan(plan: &Plan) -> Result<Self, Vec<DagError>> {
         Ok(Self::new(Dag::from_plan(plan)?))
+    }
+
+    /// 恢复持久化状态：覆盖任务状态后刷新依赖已满足的 Pending 任务为 Ready
+    pub fn restore_statuses(&mut self, statuses: BTreeMap<TaskId, TaskStatus>) {
+        for (task_id, status) in statuses {
+            if self.statuses.contains_key(&task_id) {
+                self.statuses.insert(task_id, status);
+            }
+        }
+        let _ = self.refresh_ready();
     }
 
     /// 引用底层 DAG
@@ -218,6 +228,29 @@ impl DagSchedule {
         Ok(skipped)
     }
 
+    /// 取消单个任务：状态置为 `Cancelled`，并把未进入终态的下游任务标记为 `Skipped`
+    pub fn cancel_task(&mut self, id: &str) -> Result<Vec<TaskId>, ScheduleError> {
+        let from = self.require_status(id)?;
+        if from.is_terminal() {
+            return Err(ScheduleError::InvalidTransition {
+                task: id.to_string(),
+                from,
+                to: TaskStatus::Cancelled,
+            });
+        }
+        self.statuses.insert(id.to_string(), TaskStatus::Cancelled);
+        let mut skipped = Vec::new();
+        for downstream in self.dag.downstream(id) {
+            if let Some(status) = self.statuses.get_mut(&downstream) {
+                if !status.is_terminal() {
+                    *status = TaskStatus::Skipped;
+                    skipped.push(downstream);
+                }
+            }
+        }
+        Ok(skipped)
+    }
+
     /// 取消所有未进入终态的任务（已完成/失败/跳过保持不变）
     pub fn cancel_all(&mut self) -> Vec<TaskId> {
         let mut cancelled = Vec::new();
@@ -294,6 +327,9 @@ impl RunStopReason {
     }
 }
 
+/// 运行中任务的取消令牌注册表（TUI 单任务取消使用）
+pub type TaskCancelRegistry = Arc<std::sync::Mutex<HashMap<TaskId, CancellationToken>>>;
+
 #[derive(Clone)]
 struct RunningAttempt {
     task: Task,
@@ -301,6 +337,7 @@ struct RunningAttempt {
     worker_id: String,
     attempt: u32,
     outcome: Option<AgentOutcome>,
+    task_cancel: CancellationToken,
 }
 
 enum TaskAttemptResult {
@@ -329,7 +366,9 @@ struct RunState {
     last_failures: BTreeMap<TaskId, String>,
     rework_feedback: BTreeMap<TaskId, VerificationResult>,
     verification_errors: BTreeMap<TaskId, u32>,
+    pending_verifications: Vec<TaskId>,
     started_at: Instant,
+    elapsed_offset_secs: u64,
     stop_reason: Option<RunStopReason>,
     next_worker_seq: u64,
     soft_paused: bool,
@@ -355,6 +394,8 @@ pub struct DagScheduler {
     keep_worktrees: bool,
     verifier: Arc<dyn Verifier>,
     verify_settings: VerifySettings,
+    initial_elapsed_secs: u64,
+    task_cancels: Option<TaskCancelRegistry>,
 }
 
 impl DagScheduler {
@@ -376,6 +417,8 @@ impl DagScheduler {
             keep_worktrees,
             verifier: Arc::new(CompositeVerifier::new(VerifyMode::Auto)),
             verify_settings: VerifySettings::default(),
+            initial_elapsed_secs: 0,
+            task_cancels: None,
         }
     }
 
@@ -391,6 +434,18 @@ impl DagScheduler {
         self
     }
 
+    /// 恢复运行时设置已累计的墙钟秒数（从首次启动时间累计）
+    pub fn with_initial_elapsed_secs(mut self, secs: u64) -> Self {
+        self.initial_elapsed_secs = secs;
+        self
+    }
+
+    /// 绑定单任务取消令牌注册表（TUI 可取消选中的正在运行任务）
+    pub fn with_task_cancel_registry(mut self, registry: TaskCancelRegistry) -> Self {
+        self.task_cancels = Some(registry);
+        self
+    }
+
     /// 执行一个已校验的计划，支持多 Worker 并发、预算控制与失败重试。
     pub async fn run(
         &self,
@@ -398,12 +453,7 @@ impl DagScheduler {
         plan: Plan,
         cancel: CancellationToken,
     ) -> AppResult<RunSummary> {
-        if run.agents == 0 || run.agents > 16 {
-            return Err(AppError::msg(format!(
-                "--agents 必须在 1～16 之间（当前为 {}）",
-                run.agents
-            )));
-        }
+        validate_agents(run.agents)?;
         let schedule = DagSchedule::from_plan(&plan)
             .map_err(|errors| AppError::msg(format!("计划 DAG 校验失败：{errors:?}")))?;
         let mut state = RunState {
@@ -414,7 +464,9 @@ impl DagScheduler {
             last_failures: BTreeMap::new(),
             rework_feedback: BTreeMap::new(),
             verification_errors: BTreeMap::new(),
+            pending_verifications: Vec::new(),
             started_at: Instant::now(),
+            elapsed_offset_secs: 0,
             stop_reason: None,
             next_worker_seq: 1,
             soft_paused: false,
@@ -422,16 +474,46 @@ impl DagScheduler {
         };
         state.snapshots = self.init_snapshots(&run, &plan, &state.schedule)?;
         self.emit_initial_ready(&plan, &state)?;
+        self.drive_run(run, plan, state, cancel).await
+    }
 
+    /// 从 RunStore 已持久化的快照恢复一次 Run：对账 worktree/分支、转换中断任务状态并续跑。
+    pub async fn resume(
+        &self,
+        run: RunMeta,
+        plan: Plan,
+        cancel: CancellationToken,
+    ) -> AppResult<RunSummary> {
+        validate_agents(run.agents)?;
+        let state = self.prepare_resume_state(&run, &plan)?;
+        self.emit_initial_ready(&plan, &state)?;
+        self.drive_run(run, plan, state, cancel).await
+    }
+
+    async fn drive_run(
+        &self,
+        run: RunMeta,
+        plan: Plan,
+        mut state: RunState,
+        cancel: CancellationToken,
+    ) -> AppResult<RunSummary> {
         let run_cancel = CancellationToken::new();
         let wall_timed_out = Arc::new(AtomicBool::new(false));
         let user_watcher = spawn_user_cancel_watcher(&cancel, &run_cancel);
-        let wall_watcher = spawn_wall_clock_watcher(
-            self.ledger.budget().max_wall_secs,
-            &run_cancel,
-            wall_timed_out.clone(),
-        );
+        let remaining_wall = self
+            .ledger
+            .budget()
+            .max_wall_secs
+            .saturating_sub(self.initial_elapsed_secs);
+        let wall_watcher =
+            spawn_wall_clock_watcher(remaining_wall, &run_cancel, wall_timed_out.clone());
         let mut join_set: JoinSet<TaskAttemptResult> = JoinSet::new();
+        let pending = std::mem::take(&mut state.pending_verifications);
+        for task_id in pending {
+            if let Some(active) = state.running.get(&task_id).cloned() {
+                self.spawn_verification(&run, &mut state, active, &mut join_set, &run_cancel)?;
+            }
+        }
         let mut cancel_grace: Option<Instant> = None;
 
         loop {
@@ -499,6 +581,318 @@ impl DagScheduler {
         self.finalize(run, plan, state, status)
     }
 
+    fn prepare_resume_state(&self, run: &RunMeta, plan: &Plan) -> AppResult<RunState> {
+        let persisted = {
+            let guard = lock_store(&self.store);
+            guard.load_tasks()?
+        };
+        let schedule0 = DagSchedule::from_plan(plan)
+            .map_err(|errors| AppError::msg(format!("计划 DAG 校验失败：{errors:?}")))?;
+        let now = now_iso();
+        let mut snapshots: BTreeMap<TaskId, TaskSnapshot> = BTreeMap::new();
+        for task in &plan.tasks {
+            let mut snapshot = persisted
+                .iter()
+                .find(|item| item.task_id == task.id)
+                .cloned()
+                .unwrap_or_else(|| TaskSnapshot {
+                    task_id: task.id.clone(),
+                    title: task.title.clone(),
+                    status: TaskStatus::Pending,
+                    attempt: 0,
+                    max_attempts: task.max_attempts.unwrap_or(run.max_attempts).clamp(1, 4),
+                    branch: None,
+                    worktree: None,
+                    base_commit: None,
+                    run_base_commit: Some(run.base_commit.clone()),
+                    worktree_removed: false,
+                    commits: Vec::new(),
+                    session_id: None,
+                    tokens_used: 0,
+                    turns_used: 0,
+                    last_verification: None,
+                    error: None,
+                    updated_at: now.clone(),
+                });
+            snapshot.max_attempts = task.max_attempts.unwrap_or(run.max_attempts).clamp(1, 4);
+            snapshots.insert(task.id.clone(), snapshot);
+        }
+        let snapshot_list: Vec<TaskSnapshot> = snapshots.values().cloned().collect();
+        for report in self.worktrees.reconcile(run, &snapshot_list) {
+            for warning in &report.warnings {
+                self.emit_error("reconcile", "worktree_reconcile_warning", warning, false)?;
+            }
+        }
+        let mut desired: BTreeMap<TaskId, TaskStatus> = BTreeMap::new();
+        let mut leases: BTreeMap<TaskId, WorktreeLease> = BTreeMap::new();
+        let mut running: BTreeMap<TaskId, RunningAttempt> = BTreeMap::new();
+        let mut rework_feedback: BTreeMap<TaskId, VerificationResult> = BTreeMap::new();
+        let mut last_failures: BTreeMap<TaskId, String> = BTreeMap::new();
+        let mut pending_verifications: Vec<TaskId> = Vec::new();
+        let topo = schedule0.dag().topo_order().to_vec();
+        for task_id in topo {
+            let task = plan
+                .task(&task_id)
+                .ok_or_else(|| AppError::msg(format!("恢复计划中缺少任务：{task_id}")))?;
+            let Some(snapshot) = snapshots.get_mut(&task_id) else {
+                continue;
+            };
+            let original_status = snapshot.status;
+            let intrinsic = self.resume_intrinsic_status(
+                run,
+                task,
+                snapshot,
+                &mut leases,
+                &mut running,
+                &mut rework_feedback,
+                &mut last_failures,
+                &mut pending_verifications,
+                &task_id,
+            )?;
+            let target = if matches!(intrinsic, TaskStatus::Completed | TaskStatus::Failed) {
+                intrinsic
+            } else {
+                let deps = schedule0.dag().dependencies(&task_id);
+                let dep_blocked = deps.iter().any(|dep| {
+                    matches!(
+                        desired.get(dep),
+                        Some(TaskStatus::Failed) | Some(TaskStatus::Skipped)
+                    )
+                });
+                let deps_ready = deps
+                    .iter()
+                    .all(|dep| desired.get(dep) == Some(&TaskStatus::Completed));
+                if dep_blocked {
+                    snapshot.error = Some(TaskFailure {
+                        code: "dependency_failed".to_string(),
+                        message: "上游任务失败或已跳过".to_string(),
+                    });
+                    if intrinsic == TaskStatus::Verifying {
+                        leases.remove(&task_id);
+                        running.remove(&task_id);
+                        pending_verifications.retain(|id| id != &task_id);
+                    }
+                    TaskStatus::Skipped
+                } else if !deps_ready {
+                    if intrinsic == TaskStatus::Verifying {
+                        leases.remove(&task_id);
+                        running.remove(&task_id);
+                        pending_verifications.retain(|id| id != &task_id);
+                    }
+                    TaskStatus::Pending
+                } else {
+                    intrinsic
+                }
+            };
+            snapshot.status = target;
+            snapshot.updated_at = now.clone();
+            if matches!(
+                target,
+                TaskStatus::Completed | TaskStatus::Ready | TaskStatus::Reworking
+            ) {
+                snapshot.worktree_removed = false;
+            }
+            let attempt = snapshot.attempt;
+            self.save_task(snapshot)?;
+            if target != original_status {
+                self.bus.emit(ClusterEvent::TaskStatusChanged {
+                    task_id: task_id.clone(),
+                    from: original_status,
+                    to: target,
+                    attempt,
+                    reason: Some("resume_reconciled".to_string()),
+                })?;
+            }
+            desired.insert(task_id, target);
+        }
+        let mut schedule = schedule0;
+        schedule.restore_statuses(desired);
+        Ok(RunState {
+            schedule,
+            snapshots,
+            leases,
+            running,
+            last_failures,
+            rework_feedback,
+            verification_errors: BTreeMap::new(),
+            pending_verifications,
+            started_at: Instant::now(),
+            elapsed_offset_secs: self.initial_elapsed_secs,
+            stop_reason: None,
+            next_worker_seq: 1,
+            soft_paused: false,
+            warned_scope_pairs: BTreeSet::new(),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resume_intrinsic_status(
+        &self,
+        run: &RunMeta,
+        task: &Task,
+        snapshot: &mut TaskSnapshot,
+        leases: &mut BTreeMap<TaskId, WorktreeLease>,
+        running: &mut BTreeMap<TaskId, RunningAttempt>,
+        rework_feedback: &mut BTreeMap<TaskId, VerificationResult>,
+        last_failures: &mut BTreeMap<TaskId, String>,
+        pending_verifications: &mut Vec<TaskId>,
+        task_id: &TaskId,
+    ) -> AppResult<TaskStatus> {
+        let max_attempts = snapshot.max_attempts.max(1);
+        match snapshot.status {
+            TaskStatus::Completed => Ok(TaskStatus::Completed),
+            TaskStatus::Failed => Ok(TaskStatus::Failed),
+            TaskStatus::Pending
+            | TaskStatus::Ready
+            | TaskStatus::Preparing
+            | TaskStatus::Skipped => {
+                snapshot.error = None;
+                Ok(TaskStatus::Ready)
+            }
+            TaskStatus::Cancelled if snapshot.attempt == 0 => {
+                snapshot.error = None;
+                Ok(TaskStatus::Ready)
+            }
+            TaskStatus::Reworking => {
+                if snapshot.attempt >= max_attempts {
+                    snapshot.error = Some(TaskFailure {
+                        code: "worker_limit".to_string(),
+                        message: format!("尝试次数已耗尽（{} 次），无法继续返工", snapshot.attempt),
+                    });
+                    return Ok(TaskStatus::Failed);
+                }
+                if let Some(lease) = self.recover_lease_best_effort(run, task, snapshot)? {
+                    leases.insert(task_id.clone(), lease);
+                }
+                if let Some(result) = snapshot
+                    .last_verification
+                    .clone()
+                    .filter(|result| !result.ok())
+                {
+                    rework_feedback.insert(task_id.clone(), result);
+                } else if snapshot.error.is_none() {
+                    last_failures.insert(task_id.clone(), "上次校验未通过，请继续修复".to_string());
+                }
+                snapshot.error = None;
+                Ok(TaskStatus::Reworking)
+            }
+            TaskStatus::Running | TaskStatus::Cancelled => {
+                let label = if snapshot.status == TaskStatus::Running {
+                    "中断"
+                } else {
+                    "取消"
+                };
+                if let Some(lease) = self.recover_lease_best_effort(run, task, snapshot)? {
+                    let message = format!(
+                        "qihive({task_id}): attempt {} (interrupted)",
+                        snapshot.attempt
+                    );
+                    if let Some(info) = self.snapshot_best_effort(&lease, &message, task_id)? {
+                        push_commit_record(snapshot, snapshot.attempt, &info);
+                    }
+                    self.export_patch_artifact(&lease, task_id)?;
+                    leases.insert(task_id.clone(), lease);
+                }
+                if snapshot.attempt < max_attempts {
+                    last_failures.insert(
+                        task_id.clone(),
+                        format!("上次运行被{label}，已保存/保留 WIP 快照，请基于已有改动继续完成"),
+                    );
+                    snapshot.error = None;
+                    Ok(TaskStatus::Reworking)
+                } else {
+                    snapshot.error = Some(TaskFailure {
+                        code: "worker_error".to_string(),
+                        message: format!("上次运行被{label}且尝试次数已耗尽"),
+                    });
+                    Ok(TaskStatus::Failed)
+                }
+            }
+            TaskStatus::Verifying => {
+                let Some(lease) = self.recover_lease_best_effort(run, task, snapshot)? else {
+                    if snapshot.attempt < max_attempts {
+                        last_failures.insert(
+                            task_id.clone(),
+                            "上次校验阶段工作区缺失，将重新准备尝试".to_string(),
+                        );
+                        snapshot.error = None;
+                        return Ok(TaskStatus::Reworking);
+                    }
+                    snapshot.error = Some(TaskFailure {
+                        code: "workspace_error".to_string(),
+                        message: "上次校验阶段 worktree 与分支均缺失".to_string(),
+                    });
+                    return Ok(TaskStatus::Failed);
+                };
+                leases.insert(task_id.clone(), lease.clone());
+                let existing = {
+                    let guard = lock_store(&self.store);
+                    guard.load_verification(task_id, snapshot.attempt)?
+                };
+                match existing {
+                    Some(result) if result.ok() => {
+                        snapshot.last_verification = Some(result);
+                        snapshot.error = None;
+                        Ok(TaskStatus::Completed)
+                    }
+                    Some(result) if result.verdict == Verdict::Failed => {
+                        snapshot.last_verification = Some(result.clone());
+                        if snapshot.attempt < max_attempts {
+                            rework_feedback.insert(task_id.clone(), result);
+                            snapshot.error = None;
+                            Ok(TaskStatus::Reworking)
+                        } else {
+                            let message = format!(
+                                "校验未通过且已耗尽 {} 次尝试：{}",
+                                snapshot.attempt, result.summary
+                            );
+                            snapshot.error = Some(TaskFailure {
+                                code: "verification_failed".to_string(),
+                                message,
+                            });
+                            Ok(TaskStatus::Failed)
+                        }
+                    }
+                    other => {
+                        if let Some(result) = other {
+                            snapshot.last_verification = Some(result);
+                        }
+                        running.insert(
+                            task_id.clone(),
+                            RunningAttempt {
+                                task: task.clone(),
+                                lease,
+                                worker_id: "resume".to_string(),
+                                attempt: snapshot.attempt,
+                                outcome: None,
+                                task_cancel: CancellationToken::new(),
+                            },
+                        );
+                        pending_verifications.push(task_id.clone());
+                        snapshot.error = None;
+                        Ok(TaskStatus::Verifying)
+                    }
+                }
+            }
+        }
+    }
+
+    fn recover_lease_best_effort(
+        &self,
+        run: &RunMeta,
+        task: &Task,
+        snapshot: &TaskSnapshot,
+    ) -> AppResult<Option<WorktreeLease>> {
+        match self.worktrees.recover_lease(run, task, snapshot) {
+            Ok(lease) => Ok(lease),
+            Err(err) => {
+                let message = format!("恢复任务 worktree 失败：{err}");
+                self.emit_error(&format!("task:{}", task.id), err.code(), &message, false)?;
+                Ok(None)
+            }
+        }
+    }
+
     async fn wait_next_completion(
         &self,
         join_set: &mut JoinSet<TaskAttemptResult>,
@@ -549,7 +943,7 @@ impl DagScheduler {
         };
         if reason == RunStopReason::RunWallClock {
             let limit = self.ledger.budget().max_wall_secs;
-            let used = state.started_at.elapsed().as_secs();
+            let used = state.elapsed_offset_secs + state.started_at.elapsed().as_secs();
             self.bus.emit(ClusterEvent::BudgetExhausted {
                 scope: "run_wall".to_string(),
                 used,
@@ -796,6 +1190,12 @@ impl DagScheduler {
         let worker_id = format!("w{}", state.next_worker_seq);
         state.next_worker_seq = state.next_worker_seq.saturating_add(1);
         let task_cancel = run_cancel.child_token();
+        if let Some(registry) = &self.task_cancels {
+            registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(task_id.clone(), task_cancel.clone());
+        }
         let max_task_secs = self.ledger.budget().max_task_secs;
         let worker = self.worker.clone();
         let bus = self.bus.clone();
@@ -812,6 +1212,7 @@ impl DagScheduler {
                 worker_id,
                 attempt,
                 outcome: None,
+                task_cancel,
             },
         );
         join_set.spawn(async move {
@@ -895,6 +1296,7 @@ impl DagScheduler {
             task_id, result, ..
         } = result
         {
+            self.unregister_task_cancel(&task_id);
             let Some(active) = state.running.remove(&task_id) else {
                 return Ok(());
             };
@@ -907,6 +1309,7 @@ impl DagScheduler {
             | TaskAttemptResult::TimedOut { task_id } => task_id.clone(),
             TaskAttemptResult::Verified { .. } => unreachable!("已在上面处理"),
         };
+        self.unregister_task_cancel(&task_id);
         let Some(active) = state.running.remove(&task_id) else {
             return Ok(());
         };
@@ -995,16 +1398,26 @@ impl DagScheduler {
             FinishReason::Completed => {
                 self.handle_success_attempt(run, state, active, execution, join_set, run_cancel)
             }
-            FinishReason::Cancelled => self.handle_failed_attempt(
-                state,
-                active,
-                "worker_limit",
-                "Worker 被取消",
-                execution.outcome,
-                true,
-                false,
-                run_cancel,
-            ),
+            FinishReason::Cancelled => {
+                if active.task_cancel.is_cancelled() && !run_cancel.is_cancelled() {
+                    return self.handle_task_cancelled(
+                        state,
+                        active,
+                        execution,
+                        "用户请求取消该任务",
+                    );
+                }
+                self.handle_failed_attempt(
+                    state,
+                    active,
+                    "worker_limit",
+                    "Worker 被取消",
+                    execution.outcome,
+                    true,
+                    false,
+                    run_cancel,
+                )
+            }
             FinishReason::Error | FinishReason::MaxTurns | FinishReason::TokenBudgetExceeded => {
                 let message = execution
                     .outcome
@@ -1415,6 +1828,82 @@ impl DagScheduler {
         }
     }
 
+    fn unregister_task_cancel(&self, task_id: &str) {
+        if let Some(registry) = &self.task_cancels {
+            registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(task_id);
+        }
+    }
+
+    fn handle_task_cancelled(
+        &self,
+        state: &mut RunState,
+        active: RunningAttempt,
+        execution: WorkerExecution,
+        reason: &str,
+    ) -> AppResult<()> {
+        let task_id = active.task.id.clone();
+        let snapshot_message = format!("qihive({task_id}): attempt {} (cancelled)", active.attempt);
+        let snapshot_info =
+            self.snapshot_best_effort(&active.lease, &snapshot_message, &task_id)?;
+        self.update_commit_record(state, &task_id, active.attempt, snapshot_info.as_ref())?;
+        self.export_patch_artifact(&active.lease, &task_id)?;
+        self.sync_task_tokens(state, &task_id)?;
+        let commit_sha = snapshot_info.and_then(|info| info.commit_sha);
+        self.bus.emit(ClusterEvent::WorkerFinished {
+            task_id: task_id.clone(),
+            worker_id: active.worker_id,
+            attempt: active.attempt,
+            outcome: execution.outcome,
+            commit_sha,
+        })?;
+        let skipped = state
+            .schedule
+            .cancel_task(&task_id)
+            .map_err(schedule_error)?;
+        if let Some(snapshot) = state.snapshots.get_mut(&task_id) {
+            let from = snapshot.status;
+            let attempt = snapshot.attempt;
+            snapshot.status = TaskStatus::Cancelled;
+            snapshot.error = Some(TaskFailure {
+                code: "task_cancelled".to_string(),
+                message: reason.to_string(),
+            });
+            snapshot.updated_at = now_iso();
+            self.save_task(snapshot)?;
+            self.bus.emit(ClusterEvent::TaskStatusChanged {
+                task_id: task_id.clone(),
+                from,
+                to: TaskStatus::Cancelled,
+                attempt,
+                reason: Some(reason.to_string()),
+            })?;
+        }
+        for skipped_id in skipped {
+            if let Some(snapshot) = state.snapshots.get_mut(&skipped_id) {
+                let from = snapshot.status;
+                let attempt = snapshot.attempt;
+                snapshot.status = TaskStatus::Skipped;
+                snapshot.error = Some(TaskFailure {
+                    code: "dependency_failed".to_string(),
+                    message: format!("上游任务 {task_id} 被取消：{reason}"),
+                });
+                snapshot.updated_at = now_iso();
+                self.save_task(snapshot)?;
+                self.bus.emit(ClusterEvent::TaskStatusChanged {
+                    task_id: skipped_id.clone(),
+                    from,
+                    to: TaskStatus::Skipped,
+                    attempt,
+                    reason: Some(format!("上游任务 {task_id} 被取消")),
+                })?;
+            }
+        }
+        Ok(())
+    }
+
     fn handle_cancelled_attempt(
         &self,
         state: &mut RunState,
@@ -1691,7 +2180,8 @@ impl DagScheduler {
         }
         let total_tokens = self.ledger.run_used();
         let total_turns: u32 = state.snapshots.values().map(|s| s.turns_used).sum();
-        let duration_ms = state.started_at.elapsed().as_millis() as u64;
+        let duration_ms =
+            state.elapsed_offset_secs * 1000 + state.started_at.elapsed().as_millis() as u64;
         let ordered_snapshots: Vec<TaskSnapshot> = plan
             .tasks
             .iter()
@@ -1719,6 +2209,7 @@ impl DagScheduler {
             let guard = lock_store(&self.store);
             guard.write_report(&report)?;
             guard.save_summary(&summary)?;
+            let previous = guard.load_run().ok();
             let mut meta = run.clone();
             meta.updated_at = now_iso();
             let run_snapshot = RunSnapshot {
@@ -1726,6 +2217,35 @@ impl DagScheduler {
                 status,
                 total_tokens,
                 total_turns,
+                budget: self.ledger.budget(),
+                started_at_unix: previous
+                    .as_ref()
+                    .and_then(|item| item.started_at_unix)
+                    .or_else(|| Some(now_unix())),
+                verify_mode: previous
+                    .as_ref()
+                    .map(|item| item.verify_mode)
+                    .unwrap_or_default(),
+                no_auto_verify: previous
+                    .as_ref()
+                    .map(|item| item.no_auto_verify)
+                    .unwrap_or(false),
+                verify_commands: previous
+                    .as_ref()
+                    .map(|item| item.verify_commands.clone())
+                    .unwrap_or_default(),
+                allow_shell: previous
+                    .as_ref()
+                    .map(|item| item.allow_shell)
+                    .unwrap_or(false),
+                allow_planner_commands: previous
+                    .as_ref()
+                    .map(|item| item.allow_planner_commands)
+                    .unwrap_or(false),
+                keep_worktrees: previous
+                    .as_ref()
+                    .map(|item| item.keep_worktrees)
+                    .unwrap_or(self.keep_worktrees),
             };
             guard.save_run(&run_snapshot)?;
         }
@@ -1764,14 +2284,19 @@ fn spawn_user_cancel_watcher(
 }
 
 fn spawn_wall_clock_watcher(
-    max_wall_secs: u64,
+    remaining_wall_secs: u64,
     run_cancel: &CancellationToken,
     wall_timed_out: Arc<AtomicBool>,
 ) -> tokio::task::JoinHandle<()> {
     let run = run_cancel.clone();
     tokio::spawn(async move {
+        if remaining_wall_secs == 0 {
+            wall_timed_out.store(true, Ordering::SeqCst);
+            run.cancel();
+            return;
+        }
         tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(max_wall_secs)) => {
+            _ = tokio::time::sleep(Duration::from_secs(remaining_wall_secs)) => {
                 wall_timed_out.store(true, Ordering::SeqCst);
                 run.cancel();
             }
@@ -1788,6 +2313,26 @@ fn lock_store(store: &SharedRunStore) -> MutexGuard<'_, RunStore> {
 
 fn schedule_error(err: ScheduleError) -> AppError {
     AppError::msg(format!("任务状态迁移失败：{err}"))
+}
+
+fn validate_agents(agents: u32) -> AppResult<()> {
+    if agents == 0 || agents > 16 {
+        return Err(AppError::msg(format!(
+            "--agents 必须在 1～16 之间（当前为 {agents}）"
+        )));
+    }
+    Ok(())
+}
+
+fn push_commit_record(snapshot: &mut TaskSnapshot, attempt: u32, info: &SnapshotInfo) {
+    snapshot.commits.push(AttemptCommit {
+        attempt,
+        commit_sha: info.commit_sha.clone(),
+        head_sha: info.head_sha.clone(),
+        diff_stat: info.diff_stat.clone(),
+        diff_sha256: info.diff_sha256.clone(),
+    });
+    snapshot.updated_at = now_iso();
 }
 
 fn now_iso() -> String {
