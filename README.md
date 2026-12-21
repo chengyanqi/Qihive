@@ -1,1 +1,446 @@
 # Qihive
+
+> 低开销、高性能、功能强大的编码 Agent 集群工具。
+
+**Qihive** 是继 Qimoor 之后的新项目：`Qi` 前缀沿用 Qimoor，`hive` = 蜂巢，寓意**个体轻量、分工协作、高并发集群**。
+
+当前版本完成 **M0：Rust CLI/TUI 单 Agent 内核骨架**——单个编码 Agent 可以在终端中流式对话，安全地读写文件、搜索代码、执行命令，并持久化会话；多 Agent 集群调度、worktree 隔离与 Verifier 属于 M1，本轮只预留扩展点。
+
+---
+
+## 一、核心特性（M0）
+
+- **单二进制 CLI + TUI**：Rust 编写，`cargo build --release` 产出单一可执行文件；不依赖 Node / Electron / 浏览器。
+- **自研完整 Agent 循环**：流式消费模型输出 → 文本实时渲染 → 聚合工具调用 → 权限确认 → 执行工具 → 回填结果 → 继续推理。
+- **双协议 Provider（流式）**：
+  - OpenAI 兼容：`POST {base_url}/chat/completions`，支持 `tool_calls` 增量聚合、`usage`、`[DONE]`，适配本机网关 / vLLM / Ollama 等兼容端点。
+  - Anthropic Messages API：`POST {base_url}/messages`，支持 `tool_use` / `input_json_delta`、`message_delta` 用量与 `error` 事件。
+  - 统一事件模型、SSE 拆包解析、网络/非 200 中文错误提示、**自动重试一次**（仅在尚未输出任何内容时重试，避免重复文本）。
+- **内置编码工具**：`read_file`、`write_file`、`edit_file`、`list_dir`、`grep`、`run_shell`。
+- **路径安全与权限确认**：拒绝绝对路径、`..`、失效符号链接与指向工作目录外的符号链接；默认对 `write_file` / `edit_file` / `run_shell` 弹窗确认，`--yolo` 可显式放行。
+- **会话持久化**：JSONL 追加写入 `~/.qihive/sessions/<id>/events.jsonl`，支持 `--resume` 恢复上下文与 `--list-sessions` 查看列表。
+- **TUI**：ratatui + crossterm，流式文本边收边渲染、工具卡片折叠/展开、状态栏显示协议/模型/轮次/Token/目录，支持多行输入、滚动与快捷键。
+- **保护机制**：Ctrl+C / Esc 取消、最大模型轮数、单轮 token 预算。
+- **测试齐全**：69 个测试覆盖 SSE 拆包、双协议 HTTP 流式解析与重试、Agent 工具循环、权限与取消、工具安全、配置优先级、TUI 渲染等。
+
+---
+
+## 二、架构总览
+
+```text
+┌──────────────────────────── 用户入口 ────────────────────────────┐
+│  qihive（默认 TUI）           qihive --print（脚本/非交互）       │
+│  多行输入 / 工具确认弹窗      位置参数或 stdin 提示词             │
+└───────────────┬───────────────────────────────┬──────────────────┘
+                │ AgentCommand                  │ EventSink
+                ▼                               ▼
+┌───────────────────────────────┐    ┌─────────────────────────────┐
+│         Agent 循环            │───▶│  AgentEvent 事件流          │
+│  SingleAgent (agent/mod.rs)   │    │  文本增量 / 工具状态 / 用量  │
+│  轮数 & Token 预算 / 取消      │    │  TurnFinished / Error       │
+└───────┬───────────────┬───────┘    └─────────────────────────────┘
+        │               │
+        │ ChatRequest   │ ToolCall
+        ▼               ▼
+┌───────────────┐  ┌─────────────────────────────────────────────┐
+│  Provider 层  │  │  ToolRegistry（tools/）                     │
+│  openai.rs    │  │  read/write/edit/list_dir/grep/run_shell    │
+│  anthropic.rs │  │  路径校验 · 权限确认 · 结构化错误            │
+│  sse/transport│  └─────────────────────────────────────────────┘
+└───────┬───────┘
+        │ HTTPS / SSE
+        ▼
+  模型服务（OpenAI 兼容 / Anthropic）
+```
+
+更详细的模块职责、事件流与 M1 扩展点见 [docs/architecture.md](docs/architecture.md)。
+
+### 目录结构
+
+```text
+qihive/
+├── Cargo.toml / Cargo.lock
+├── README.md
+├── docs/
+│   └── architecture.md          # 架构、事件流、M1 扩展点
+├── examples/
+│   └── mock_gateway.rs          # 本地 mock 网关（OpenAI + Anthropic），用于端到端自测
+├── src/
+│   ├── main.rs                  # 二进制入口：解析参数 → 会话 → TUI / print
+│   ├── lib.rs                   # 库导出，便于集成测试
+│   ├── cli.rs                   # clap 命令行参数
+│   ├── config.rs                # 配置合并（CLI > 环境变量 > config.toml）
+│   ├── error.rs                 # 应用级错误
+│   ├── event.rs                 # AgentEvent / AgentOutcome / EventSink
+│   ├── print.rs                 # --print 模式输出
+│   ├── util.rs                  # 时间、会话 ID、截断等小工具
+│   ├── provider/
+│   │   ├── mod.rs               # Provider trait 与工厂
+│   │   ├── types.rs             # ChatMessage / ChatRequest / StreamEvent / Usage
+│   │   ├── sse.rs               # 不依赖第三方 SSE 的增量解析器
+│   │   ├── transport.rs         # reqwest SSE 传输、状态码中文错误、重试一次
+│   │   ├── openai.rs            # OpenAI 兼容请求编码与流式解码
+│   │   └── anthropic.rs         # Anthropic Messages 请求编码与流式解码
+│   ├── agent/
+│   │   └── mod.rs               # Agent trait、单 Agent 循环、权限与取消
+│   ├── tools/
+│   │   ├── mod.rs               # Tool trait、ToolRegistry、结构化 ToolOutput
+│   │   ├── path.rs              # 工作区路径安全解析
+│   │   ├── fs.rs                # read/write/edit/list_dir/grep
+│   │   └── shell.rs             # run_shell（超时、取消、输出截断）
+│   ├── session/
+│   │   └── mod.rs               # JSONL 会话持久化、恢复与列表
+│   ├── tui/
+│   │   ├── mod.rs               # 终端初始化/恢复、输入线程、事件循环
+│   │   ├── state.rs             # AppState、按键处理、AgentEvent 归并
+│   │   ├── render.rs            # ratatui 绘制（对话、输入框、状态栏、弹窗）
+│   │   └── text.rs              # 中文宽字符换行与输入光标定位
+│   └── cluster/
+│       └── mod.rs               # M1 调度器 / Verifier / WorkerSpec 预留接口
+└── tests/
+    ├── agent_loop.rs            # Agent 循环、权限、取消、预算、会话恢复
+    ├── tools.rs                 # 工具行为、路径越界、Shell 超时与截断
+    ├── provider_http.rs         # 本地 mock HTTP 服务器验证 SSE、请求头与重试
+    └── config_priority.rs       # 配置优先级
+```
+
+---
+
+## 三、构建与运行
+
+### 环境要求
+
+- Rust stable（开发验证版本：rustc 1.100.1）。
+- Windows 10/11、Linux、macOS。Windows 优先使用 MSVC 或 GNU 工具链；代码本身跨平台。
+- 无需 Node.js / Python 运行时。
+
+### 构建
+
+```bash
+cargo build --release
+# Windows: target\release\qihive.exe
+# Linux / macOS: target/release/qihive
+```
+
+安装到 PATH（可选）：
+
+```bash
+cargo install --path .
+```
+
+### 快速开始
+
+```bash
+# 1. 启动 TUI（默认）
+qihive
+
+# 2. 指定协议 / 模型 / 本地 OpenAI 兼容网关
+qihive --provider openai --model gpt-4.1-mini \
+  --base-url http://127.0.0.1:8000/v1 --api-key local-key
+
+# 3. 非交互单轮模式（stdout 只输出模型文本，工具日志走 stderr）
+qihive --print --yolo "读取 README.md 并总结这个项目"
+
+# 4. 从 stdin 读取提示词
+echo "列出当前目录并说明结构" | qihive --print --yolo
+
+# 5. 用 Anthropic 协议
+qihive --provider anthropic --model claude-sonnet-4-5 --print "解释 src/main.rs"
+
+# 6. 查看 / 恢复会话
+qihive --list-sessions
+qihive --resume 20261221-023131-9e38
+```
+
+> `--print` 默认**拒绝**需要确认的 `write_file` / `edit_file` / `run_shell`，不会挂起等待输入；需要自动执行时显式加 `--yolo`。请只在可信提示词与可信工作目录下使用 `--yolo`。
+
+### 使用本地 mock 网关验证完整流程
+
+仓库自带一个仅用于自测的 mock 网关（脚本：写文件 → 编辑文件 → 读文件 → 执行命令 → 最终答复），同时支持两种协议：
+
+```bash
+# 终端 A：启动 mock 网关
+cargo run --example mock_gateway -- openai 18080
+# 或
+cargo run --example mock_gateway -- anthropic 18080
+
+# 终端 B：运行 qihive --print（Windows 下二进制为 qihive.exe）
+qihive --provider openai --model mock-model \
+  --base-url http://127.0.0.1:18080/v1 --api-key mock-key \
+  --print --yolo "请演示读写文件并执行命令"
+```
+
+预期：`qihive-demo.txt` 被创建并编辑为 `你好, Qihive!`，stdout 实时输出最终答复，stderr 依次打印 5 次工具调用状态。
+
+---
+
+## 四、命令行参数
+
+| 参数 | 说明 |
+| --- | --- |
+| `--provider <openai\|anthropic>` | 模型服务协议；默认 `openai` |
+| `--model <MODEL>` | 模型名；默认 OpenAI 为 `gpt-4.1-mini`，Anthropic 为 `claude-sonnet-4-5` |
+| `--base-url <URL>` | 服务根地址（默认已包含 `/v1`）；OpenAI 追加 `/chat/completions`，Anthropic 追加 `/messages` |
+| `--api-key <KEY>` | API Key；推荐改用环境变量或配置文件，避免出现在进程参数中 |
+| `--cwd <DIR>` | 工作目录；所有文件工具限制在该目录内，默认当前目录 |
+| `--resume <SESSION_ID>` | 恢复指定会话继续对话（恢复历史消息与累计用量） |
+| `--print` | 非交互单轮模式；提示词来自位置参数或标准输入 |
+| `--yolo` | 自动批准 `write_file` / `edit_file` / `run_shell` |
+| `--max-turns <N>` | 单轮对话内最大模型调用轮数，默认 `24`（范围 1～1000） |
+| `--max-tokens <TOKENS>` | 单轮对话累计 token 预算（输入 + 输出），默认 `200000` |
+| `--max-output-tokens <TOKENS>` | 单次模型回复最大输出 token，默认 `4096`（Anthropic 必填，OpenAI 兼容请求不下发） |
+| `--list-sessions` | 打印会话列表后退出（不要求 API Key） |
+| `[PROMPT]...` | 提示词，仅用于 `--print` 模式 |
+| `-h, --help` / `-V, --version` | 帮助与版本 |
+
+### `--print` 退出码
+
+| 退出码 | 含义 |
+| --- | --- |
+| `0` | 正常完成 |
+| `1` | 配置、网络、模型或持久化错误 |
+| `2` | 达到最大轮数或 token 预算上限，提前结束 |
+| `130` | 用户按 Ctrl+C 取消 |
+
+---
+
+## 五、配置说明
+
+**配置优先级：命令行参数 > 环境变量 > `~/.qihive/config.toml` > 内置默认值。**
+
+配置文件路径：`~/.qihive/config.toml`（Windows 即 `%USERPROFILE%\.qihive\config.toml`）。
+设置环境变量 `QIHIVE_HOME` 可以把配置、会话目录整体迁移到自定义目录（便于隔离测试）。
+
+### config.toml 示例
+
+```toml
+# 所有字段均可省略；未知字段会报错以尽早发现拼写问题
+provider = "openai"                     # openai | anthropic
+model = "gpt-4.1-mini"
+base_url = "https://api.openai.com/v1"  # 需包含 /v1 等版本前缀
+api_key = "sk-..."                      # 更推荐使用环境变量
+yolo = false
+max_turns = 24
+max_tokens = 200000
+max_output_tokens = 4096
+system_prompt = "你是一个专注编码任务的助手……"
+```
+
+### 环境变量
+
+| 环境变量 | 对应配置 | 说明 |
+| --- | --- | --- |
+| `QIHIVE_HOME` | — | 数据根目录，默认 `~/.qihive`；配置文件与会话都在其下 |
+| `QIHIVE_PROVIDER` | `provider` | `openai` / `anthropic` |
+| `QIHIVE_MODEL` | `model` | 模型名 |
+| `QIHIVE_BASE_URL` | `base_url` | 必须以 `http://` 或 `https://` 开头 |
+| `QIHIVE_API_KEY` | `api_key` | 通用 API Key |
+| `OPENAI_API_KEY` | `api_key` | 当 provider 为 openai 且未设置 `QIHIVE_API_KEY` 时回退读取 |
+| `ANTHROPIC_API_KEY` | `api_key` | 当 provider 为 anthropic 且未设置 `QIHIVE_API_KEY` 时回退读取 |
+| `QIHIVE_CWD` | — | 默认工作目录（`--cwd` 优先）；配置文件不支持该字段 |
+| `QIHIVE_YOLO` | `yolo` | `true/false/1/0/yes/no/on/off` |
+| `QIHIVE_MAX_TURNS` | `max_turns` | 正整数 |
+| `QIHIVE_MAX_TOKENS` | `max_tokens` | 正整数 |
+| `QIHIVE_MAX_OUTPUT_TOKENS` | `max_output_tokens` | 正整数 |
+| `QIHIVE_SYSTEM_PROMPT` | `system_prompt` | 覆盖默认系统提示词 |
+
+> API Key 缺失时会给出中文提示并以退出码 1 结束；日志与错误信息不会输出完整 Key。
+
+---
+
+## 六、TUI 使用说明
+
+### 界面布局
+
+- **顶部 / 主体对话区**：用户消息、模型流式文本（带闪烁光标 `▍`）、工具卡片（状态 + 折叠结果）、提示与错误；标题显示当前会话 ID。
+- **底部多行输入框**：最多显示 6 行，支持自动换行与光标定位。
+- **状态栏**：`qihive` 标识、`provider/model`、轮次、Token 用量（入/出/总计/预算）、权限模式（`[确认]` / `[YOLO]`）、当前工作目录、`● 生成中`。
+- **确认弹窗**：对 `write_file` / `edit_file` / `run_shell` 显示工具名、请求摘要与操作选项。
+
+### 快捷键
+
+| 按键 | 功能 |
+| --- | --- |
+| `Enter` | 发送消息 |
+| `Shift+Enter` | 输入框内换行（等价方案：`Alt+Enter`、`Ctrl+J`） |
+| `Esc` | 生成中：取消当前生成；确认弹窗中：拒绝并取消生成 |
+| `Ctrl+C` | 生成中：取消当前生成；确认弹窗中：拒绝并取消生成 |
+| `Ctrl+Q` | 退出 TUI（若正在生成会先取消） |
+| `PageUp` / `PageDown` | 向上 / 向下滚动对话区；滚动到底部后恢复自动跟随 |
+| `Ctrl+T` | 展开 / 折叠所有工具结果（默认折叠，仅显示一行预览） |
+| `←` / `→` / `Home` / `End` | 移动输入光标 |
+| `Backspace` / `Delete` | 删除光标前 / 后一个字符 |
+| `Ctrl+U` / `Ctrl+A` / `Ctrl+E` | 清空输入 / 光标到行首 / 光标到行尾 |
+| 确认弹窗 `y` / `n` / `a` | 允许本次 / 拒绝本次 / 本会话全部允许（`a` 后不再询问） |
+
+> 说明：部分终端/输入法不会区分 `Shift+Enter` 与普通 `Enter`，此时请使用 `Alt+Enter` 或 `Ctrl+J` 换行。粘贴多行文本时启用 Bracketed Paste，不会误触发发送。
+
+### 权限策略
+
+| 工具 | 只读 | 默认（TUI） | 默认（`--print`） | `--yolo` |
+| --- | --- | --- | --- | --- |
+| `read_file` / `list_dir` / `grep` | 是 | 直接执行 | 直接执行 | 直接执行 |
+| `write_file` / `edit_file` | 否 | 弹窗确认 | 拒绝并返回结构化错误 | 自动执行 |
+| `run_shell` | 否 | 弹窗确认 | 拒绝并返回结构化错误 | 自动执行 |
+
+---
+
+## 七、内置工具
+
+所有文件工具只能访问 `--cwd` 指定的工作目录内部。
+
+| 工具 | 参数 | 说明 |
+| --- | --- | --- |
+| `read_file` | `path`，可选 `offset`（1 起始行号）、`limit` | 读取 UTF-8/文本文件，按行切片；单次最多返回 100,000 字符；拒绝 >4MB 或二进制文件；空文件返回空字符串 |
+| `write_file` | `path`、`content` | 创建或完整覆盖写入，自动创建父目录 |
+| `edit_file` | `path`、`old_string`、`new_string` | 唯一字符串替换；找不到（`not_found`）或多处匹配（`tool_error`）都会返回错误；自动兼容 Windows CRLF 文件与 LF 形式的 `old_string` |
+| `list_dir` | 可选 `path`（默认 `.`） | 列出直接子项（目录 / 文件大小 / 链接），最多展示 1000 项 |
+| `grep` | `pattern`（正则）、可选 `path`、`ignore_case`、`max_results`（1～1000，默认 100） | 递归文本搜索，返回 `相对路径:行号: 内容`；跳过 `.git`、`target`、`node_modules`、`.qihive`、符号链接、二进制文件与 >4MB 文件 |
+| `run_shell` | `command`、可选 `timeout_secs`（1～300，默认 30） | 在 `--cwd` 下执行命令；Windows 优先 `powershell.exe -NoProfile -NonInteractive -Command`（强制 UTF-8 输出，找不到时回退 `cmd.exe /C`），类 Unix 使用 `sh -c`；stdout/stderr 各最多保留 16,000 字节，超出截断并标记；超时或取消会终止 Shell 进程 |
+
+### 结构化错误
+
+工具失败不 panic，统一返回 `is_error = true` 与 JSON 字符串：
+
+```json
+{"ok":false,"error":{"code":"path_escape","message":"路径不允许包含 '..'：../secret.txt"}}
+```
+
+常见错误码：`invalid_args`、`path_escape`、`not_found`、`io_error`、`tool_error`、`timeout`、`cancelled`、`permission_denied`、`unknown_tool`、`budget_exceeded`。Shell 超时/取消时还会附带 `stdout`、`stderr` 与截断标记。
+
+### 路径安全
+
+- 拒绝空路径、绝对路径（盘符、UNC、`/` 或 `\` 开头）、任意 `..` 路径段（同时检查 `/` 与 `\`）。
+- 逐段检查符号链接：链接必须能解析且目标仍在工作目录内，失效链接或指向目录外的链接一律拒绝。
+- `run_shell` 不是操作系统级沙箱：命令本身可以访问工作目录之外的文件，因此默认必须经用户确认或显式 `--yolo`。
+
+---
+
+## 八、Provider 与错误处理
+
+### 端点拼接
+
+| 协议 | 默认 `base_url` | 实际请求地址 | 鉴权头 |
+| --- | --- | --- | --- |
+| OpenAI 兼容 | `https://api.openai.com/v1` | `{base_url}/chat/completions` | `Authorization: Bearer <api_key>` |
+| Anthropic | `https://api.anthropic.com/v1` | `{base_url}/messages` | `x-api-key: <api_key>`、`anthropic-version: 2023-06-01` |
+
+如果 `base_url` 已经以 `/chat/completions`（OpenAI）或 `/messages`（Anthropic）结尾，则不会重复追加。
+
+### 流式解析细节
+
+- **SSE 解析**：自实现增量解析器，按字节缓冲行，正确处理 TCP 拆包（包括 CRLF 中间、多字节 UTF-8 字符中间）、单包多事件、多行 `data:`、注释心跳与末尾无换行。
+- **OpenAI**：解析 `delta.content`、`delta.tool_calls`（按 `index` 聚合 `id` / `name` / `arguments` 增量）、`finish_reason`、末尾 `usage` 与 `[DONE]`；兼容服务端直接关闭连接的结束方式。
+- **Anthropic**：处理 `message_start`、`content_block_start`（`text` / `tool_use`）、`content_block_delta`（`text_delta` / `input_json_delta`）、`content_block_stop`、`message_delta`（`stop_reason` 与 `output_tokens`）、`message_stop`、`error`。
+- **统一事件**：`TextDelta`、`ToolCallDelta`、`ToolCallComplete`、`Usage`、`Done`、`Error`。
+- **重试一次**：网络连接失败、HTTP `408/429/5xx` 自动重试一次；`400/401/403/404` 等不重试；流式响应在尚未输出任何内容事件前中断也会重试一次；一旦已经输出过文本/工具增量则不重试，避免内容重复，并给出中文提示。
+- **中文错误提示**：`401/403` 鉴权失败、`404` 地址不存在、`408/429` 限流、`400/422` 参数被拒绝、`5xx` 服务暂不可用，均附带请求地址与服务端响应摘要（截断 300 字符）。
+
+---
+
+## 九、会话持久化
+
+- 位置：`${QIHIVE_HOME:-~/.qihive}/sessions/<session-id>/events.jsonl`（`--cwd` 下的 `.qihive/` 不会被写入；当前 M0 统一存放在用户目录）。
+- 会话 ID 格式：`YYYYMMDD-HHMMSS-<4位十六进制>`（UTC 时间 + 短随机后缀）。
+- JSONL 每条记录一行，追加写入并 `flush`：
+
+```jsonl
+{"type":"session_meta","version":1,"id":"20261221-023131-9e38","created_at":"2026-12-21T02:31:31Z","provider":"anthropic","model":"mock-claude","cwd":"D:\\work\\demo"}
+{"type":"message","message":{"role":"user","content":"请演示读写文件并执行命令"}}
+{"type":"message","message":{"role":"assistant","content":"我先创建演示文件。","tool_calls":[{"id":"toolu_demo_0","name":"write_file","arguments":"{\"path\":\"qihive-demo.txt\",\"content\":\"Hello, Qihive!\\n\"}"}]}}
+{"type":"message","message":{"role":"tool","content":"已写入 qihive-demo.txt（15 字节，1 行）","tool_call_id":"toolu_demo_0","is_error":false}}
+{"type":"usage","input_tokens":130,"output_tokens":45}
+```
+
+- `--resume <id>`：恢复历史消息、累计 token 用量并继续追加写入；TUI 会还原历史对话与工具卡片。
+- `--list-sessions`：按更新时间倒序展示会话 ID、更新时间（UTC）、消息数、模型与首条用户消息摘要。
+- 容错：如果进程崩溃导致最后一行 JSON 不完整，恢复时会忽略该行；中间行损坏会明确报错。
+
+---
+
+## 十、依赖说明
+
+依赖保持精简，均选择成熟 crate；`Cargo.toml` 中也有逐项中文注释。
+
+| 依赖 | 用途与引入原因 |
+| --- | --- |
+| `clap`（derive） | 标准命令行参数解析，自动生成帮助 |
+| `tokio` | 异步运行时：网络流、子进程、信号、定时器与 channel |
+| `tokio-util` | `CancellationToken`，统一取消流式输出、确认等待、工具执行 |
+| `futures-util` + `async-stream` | 组合 Provider 事件流，用生成器风格编写带重试的 SSE 流状态机 |
+| `reqwest`（`rustls-tls`，关闭默认特性） | 成熟 HTTP 客户端；纯 Rust TLS 避免 Windows / Linux 的 OpenSSL 差异；`stream` 支持边收边解析 |
+| `serde` / `serde_json` / `toml` | 请求体、SSE 数据、JSONL 会话与 TOML 配置解析 |
+| `ratatui` + `crossterm` | 终端 UI 布局与跨平台按键/终端控制 |
+| `regex` | `grep` 工具的正则搜索 |
+| `unicode-width` | 中文宽字符换行与光标列计算 |
+| `async-trait` | 让 `Agent` / `Tool` / `Scheduler` 等 trait 支持异步方法 |
+| `thiserror` | 清晰的领域错误定义 |
+| `tempfile`（dev） | 测试用临时工作目录 |
+
+---
+
+## 十一、测试与验证
+
+```bash
+cargo fmt --check
+cargo test
+cargo build --release
+```
+
+当前覆盖（共 **69** 个测试，全部通过）：
+
+| 测试文件 | 数量 | 覆盖内容 |
+| --- | --- | --- |
+| `src/**` 单元测试 | 41 | SSE 拆包（CRLF、UTF-8 拆包、多事件、`finish`）、OpenAI/Anthropic 请求编码与解码、配置优先级、路径解析、会话 JSONL（含尾部损坏修复）、`ApprovalHandle`、输入排版、TUI 渲染（`TestBackend`）与状态归并 |
+| `tests/agent_loop.rs` | 12 | 完整工具循环与事件、自动/拒绝/交互权限、`AllowSession`、流式中取消、工具调用中取消与历史修复、最大轮数、Token 预算、流式错误、非法参数、会话持久化与续聊、单轮多工具调用 |
+| `tests/tools.rs` | 9 | 读写编辑列表搜索全流程、CRLF 兼容、路径越界拒绝、未知工具与非法参数、Shell 输出/非零退出/超时/取消/截断 |
+| `tests/provider_http.rs` | 5 | 本地 mock HTTP 服务器验证 OpenAI 与 Anthropic 真实 HTTP 流式请求头/请求体/拆包解析、500 重试一次成功、503 重试后中文错误、401 不重试与中文提示 |
+| `tests/config_priority.rs` | 2 | 命令行 > 环境变量 > 配置文件 > 默认值；无配置文件回退默认 |
+
+### Windows 实机验证（release 二进制 + 本地 mock 网关）
+
+已在 Windows 10 上以 `target\release\qihive.exe` 实测：
+
+- `qihive --help`、`qihive --version`、`qihive --list-sessions` 正常运行。
+- OpenAI 兼容协议：`qihive --print --yolo` 驱动 mock 网关完成「`write_file` → `edit_file` → `read_file` → `run_shell`（PowerShell UTF-8 输出）→ 最终答复」，stdout 流式输出，stderr 打印 5 次工具调用状态，生成 `qihive-demo.txt` 内容为 `你好, Qihive!`。
+- Anthropic Messages 协议：同样完成上述全流程。
+- `--resume <session-id>`：恢复 10 条历史消息后继续对话，新请求包含完整上下文，会话文件追加到 12 条消息。
+- 未配置 API Key 时输出中文提示并以退出码 1 结束。
+
+---
+
+## 十二、M0 已完成项与 M1 规划
+
+### M0 已完成
+
+- [x] Cargo 工程、单二进制 `qihive`、clap 参数、配置优先级与中文校验
+- [x] 统一 `Provider` trait 与内部事件（文本增量、工具调用增量/完成、用量、结束、错误）
+- [x] OpenAI 兼容 SSE 流式解析（`tool_calls` 增量聚合）与 Anthropic Messages SSE 流式解析（`tool_use` / `input_json_delta`）
+- [x] 请求错误 / 网络中断 / 非 200 中文错误提示与自动重试一次
+- [x] 流式 Agent 循环、工具结果回填、Ctrl+C/Esc 取消、最大轮数与 token 预算
+- [x] 六个内置工具、路径安全、结构化错误、TUI 确认 / 拒绝 / 会话内全部允许、`--yolo`
+- [x] JSONL 会话持久化、`--resume`、`--list-sessions`
+- [x] ratatui TUI：流式渲染、工具卡片折叠/展开、多行输入、状态栏、确认弹窗、滚动与快捷键
+- [x] 单元 / 集成测试、mock 网关示例、Windows `--print` 端到端实测
+- [x] README 与 `docs/architecture.md`
+
+### 已知限制（M0 范围）
+
+- `run_shell` 仅终止直接 Shell 进程，超时/取消时由 Shell 再派生的孙进程可能残留；它也不是 OS 级沙箱。
+- `Shift+Enter` 依赖终端上报修饰键，部分终端需使用 `Alt+Enter` / `Ctrl+J` 替代。
+- OpenAI 请求固定携带 `stream_options.include_usage=true`；极少数旧版兼容网关若不识别该字段需自行忽略或升级。
+- Token 预算依赖 Provider 返回的 `usage`；若网关不返回用量，则仅由 `max_turns` 兜底保护。
+- 会话统一存放在 `~/.qihive/sessions`，尚未按项目目录分桶；`--resume` 沿用当前启动参数中的 provider/model/cwd。
+- TUI 目前面向单个 Agent；不支持图片多模态输入、上下文自动压缩与历史消息编辑。
+- HTTP 客户端仅设置连接超时，没有流式空闲超时；服务端建立连接后长时间不发送数据时需用户按 Esc / Ctrl+C 取消。
+
+### M1 规划
+
+1. **集群调度器**：实现 `cluster::Scheduler`，支持任务拆分 / 依赖 DAG、并发上限、失败重试与结果汇总。
+2. **worktree 隔离**：为每个 Worker 创建独立 git worktree 与分支，复用同一 `SingleAgent` / `ToolRegistry`，结束后自动生成 diff 供合并。
+3. **独立 Verifier**：实现 `cluster::Verifier`，对 Worker 产出运行测试 / 代码审查，给出结构化 `VerificationReport` 与返工反馈。
+4. **事件总线**：基于 `AgentEvent` / `EventSink` 扩展多 Worker 事件汇聚、订阅与持久化，TUI 增加 Worker 面板与任务树。
+5. **权限与沙箱增强**：可配置规则（allow/deny 列表）、目录级白名单、命令沙箱与审计日志。
+6. **上下文与成本管理**：上下文自动压缩、模型路由、精确 token 预算与缓存。
+7. **工具生态**：MCP 接入、git 专属工具、补丁工具、后台任务管理等。
+8. **会话增强**：按项目分桶、会话搜索、`--resume` 与 worktree 绑定。

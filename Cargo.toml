@@ -1,0 +1,47 @@
+[package]
+name = "qihive"
+version = "0.1.0"
+edition = "2021"
+description = "Qihive：低开销、高性能的编码 Agent 集群工具（M0 单 Agent 内核）"
+
+[[bin]]
+name = "qihive"
+path = "src/main.rs"
+
+[dependencies]
+# 命令行参数解析
+clap = { version = "4", features = ["derive"] }
+# 异步运行时：网络流、子进程、信号与定时器
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "time", "sync", "io-util", "signal"] }
+# 可取消令牌，用于 Ctrl+C / Esc 打断流式输出与工具执行
+tokio-util = { version = "0.7", default-features = false, features = ["rt"] }
+# 流式组合与 StreamExt
+futures-util = "0.3"
+# 用 async 生成器编写 SSE 流状态机
+async-stream = "0.3"
+# HTTP 客户端（纯 Rust TLS，避免 Windows/Linux 的 OpenSSL 依赖差异）
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+# JSON 与配置文件解析
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+# TUI
+ratatui = "0.29"
+crossterm = "0.28"
+# grep 工具的正则匹配
+regex = "1"
+# 终端显示宽度计算（中文宽字符换行）
+unicode-width = "0.2"
+# 异步 trait（Agent / Tool）
+async-trait = "0.1"
+# 便于定义清晰的领域错误
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

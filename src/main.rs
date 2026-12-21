@@ -1,0 +1,183 @@
+//! Qihive 二进制入口：解析参数、加载配置、会话与 Provider，分发到 TUI 或 --print 模式。
+
+use std::io::{IsTerminal, Read};
+use std::path::Path;
+use std::sync::Arc;
+
+use clap::Parser;
+
+use qihive::agent::{AgentConfig, ApprovalHandle, PermissionMode, SingleAgent};
+use qihive::cli::Cli;
+use qihive::config::{
+    config_file_path, load_file_config, process_env_map, resolve_config, AppConfig,
+};
+use qihive::error::{AppError, AppResult};
+use qihive::print::run_print;
+use qihive::provider::{build_http_client, create_provider, ProviderKind};
+use qihive::session::{format_session_list, list_sessions, Session};
+use qihive::tools::ToolRegistry;
+use qihive::tui::run_tui;
+use qihive::tui::state::StatusInfo;
+use qihive::util::qihive_home;
+
+#[tokio::main]
+async fn main() {
+    let code = match run().await {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("错误：{err}");
+            1
+        }
+    };
+    std::process::exit(code);
+}
+
+async fn run() -> AppResult<i32> {
+    let cli = Cli::parse();
+    let home = qihive_home();
+    if cli.list_sessions {
+        let summaries = list_sessions(&home)?;
+        println!("{}", format_session_list(&summaries));
+        return Ok(0);
+    }
+
+    let current_dir = std::env::current_dir()
+        .map_err(|err| AppError::msg(format!("无法获取当前工作目录：{err}")))?;
+    let file_config = load_file_config(&config_file_path(&home))?;
+    let env_map = process_env_map();
+    let env_reader = |key: &str| env_map.get(key).cloned();
+    let config = resolve_config(&cli, &env_reader, &file_config, &current_dir, &home)?;
+    if !config.print && !config.prompt.is_empty() {
+        return Err(AppError::msg(
+            "位置参数提示词仅用于 --print 模式；交互模式请直接运行 qihive，并在 TUI 中输入消息。",
+        ));
+    }
+    launch(config).await
+}
+
+async fn launch(config: AppConfig) -> AppResult<i32> {
+    let api_key = config
+        .api_key
+        .clone()
+        .filter(|key| !key.trim().is_empty())
+        .ok_or_else(|| AppError::msg(api_key_hint(config.provider)))?;
+    let client = build_http_client().map_err(AppError::msg)?;
+    let provider = create_provider(
+        client,
+        config.provider,
+        &config.base_url,
+        &api_key,
+        &config.model,
+    );
+    let tools = Arc::new(ToolRegistry::coding_default());
+    let agent_config = AgentConfig {
+        system_prompt: config.system_prompt.clone(),
+        max_turns: config.max_turns,
+        max_token_budget: config.max_tokens,
+        max_output_tokens: config.max_output_tokens,
+        root: config.cwd.clone(),
+        provider_label: config.provider.label().to_string(),
+        model: config.model.clone(),
+    };
+
+    if !config.print && (!std::io::stdin().is_terminal() || !std::io::stdout().is_terminal()) {
+        return Err(AppError::msg(
+            "当前不是交互式终端，无法启动 TUI；请使用 --print 进入非交互模式。",
+        ));
+    }
+
+    let (session, history) = open_or_create_session(&config)?;
+    let session_id = session.id().to_string();
+    let input_tokens = session.input_tokens;
+    let output_tokens = session.output_tokens;
+
+    if config.print {
+        let prompt = collect_print_prompt(&config.prompt)?;
+        let permission = if config.yolo {
+            PermissionMode::Auto
+        } else {
+            PermissionMode::Deny
+        };
+        let mut agent =
+            SingleAgent::new(provider, tools, agent_config, permission).with_session(session);
+        return run_print(&mut agent, prompt).await;
+    }
+
+    let approvals = ApprovalHandle::new();
+    let permission = if config.yolo {
+        PermissionMode::Auto
+    } else {
+        PermissionMode::Ask(approvals.clone())
+    };
+    let agent = SingleAgent::new(provider, tools, agent_config, permission).with_session(session);
+    let status = StatusInfo {
+        provider: config.provider.label().to_string(),
+        model: config.model.clone(),
+        cwd: config.cwd.to_string_lossy().to_string(),
+        yolo: config.yolo,
+        session_id,
+        budget: config.max_tokens,
+        turn: 0,
+        input_tokens,
+        output_tokens,
+    };
+    run_tui(agent, approvals, status, &history).await?;
+    Ok(0)
+}
+
+fn open_or_create_session(
+    config: &AppConfig,
+) -> AppResult<(Session, Vec<qihive::provider::ChatMessage>)> {
+    if let Some(id) = &config.resume {
+        let session = Session::open(&config.home_dir, id).map_err(|err| {
+            AppError::msg(format!(
+                "{err}。可使用 qihive --list-sessions 查看已保存的会话。"
+            ))
+        })?;
+        let history = session.messages.clone();
+        return Ok((session, history));
+    }
+    let session = Session::create(
+        &config.home_dir,
+        config.provider,
+        &config.model,
+        &config.cwd,
+    )?;
+    Ok((session, Vec::new()))
+}
+
+fn collect_print_prompt(args: &[String]) -> AppResult<String> {
+    if !args.is_empty() {
+        let joined = args.join(" ");
+        let trimmed = joined.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+        return Err(AppError::msg("--print 模式的提示词不能为空。"));
+    }
+    if std::io::stdin().is_terminal() {
+        return Err(AppError::msg(
+            "--print 模式需要提示词：请作为参数传入（例如 qihive --print \"介绍一下这个项目\"），或通过标准输入提供。",
+        ));
+    }
+    let mut buffer = String::new();
+    std::io::stdin()
+        .read_to_string(&mut buffer)
+        .map_err(|err| AppError::msg(format!("读取标准输入失败：{err}")))?;
+    let trimmed = buffer.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::msg("标准输入为空，--print 模式需要非空提示词。"));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn api_key_hint(provider: ProviderKind) -> String {
+    let specific = match provider {
+        ProviderKind::OpenAi => "OPENAI_API_KEY",
+        ProviderKind::Anthropic => "ANTHROPIC_API_KEY",
+    };
+    let config_path = Path::new("~/.qihive/config.toml").display();
+    format!(
+        "缺少 API Key：请通过 --api-key、环境变量 QIHIVE_API_KEY（或 {specific}）或配置文件 {config_path} 中的 api_key 提供。"
+    )
+}

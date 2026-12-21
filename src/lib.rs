@@ -1,0 +1,14 @@
+//! Qihive 库入口：暴露各模块供二进制入口与集成测试使用。
+
+pub mod agent;
+pub mod cli;
+pub mod cluster;
+pub mod config;
+pub mod error;
+pub mod event;
+pub mod print;
+pub mod provider;
+pub mod session;
+pub mod tools;
+pub mod tui;
+pub mod util;

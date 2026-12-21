@@ -1,0 +1,424 @@
+//! 本地 mock 模型网关（仅用于开发自测与演示，不属于正式功能）。
+//!
+//! 同时支持两种协议：OpenAI 兼容（/v1/chat/completions）与 Anthropic（/v1/messages）。
+//! 脚本按工具结果数量推进：
+//! 1. write_file 创建 qihive-demo.txt
+//! 2. edit_file 把 Hello 替换为“你好”
+//! 3. read_file 读取文件
+//! 4. run_shell 执行命令查看文件内容
+//! 5. 输出最终答复
+//!
+//! 用法：`cargo run --example mock_gateway -- openai 18080`
+//!       `cargo run --example mock_gateway -- anthropic 18080`
+
+use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::thread::sleep;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Protocol {
+    OpenAi,
+    Anthropic,
+}
+
+fn main() -> io::Result<()> {
+    let mut args = std::env::args().skip(1);
+    let protocol = match args.next().as_deref() {
+        Some("anthropic") => Protocol::Anthropic,
+        Some("openai") | None => Protocol::OpenAi,
+        Some(other) => {
+            eprintln!("未知协议：{other}（可选 openai / anthropic）");
+            std::process::exit(2);
+        }
+    };
+    let port: u16 = args
+        .next()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(18080);
+    let listener = TcpListener::bind(("127.0.0.1", port))?;
+    let name = match protocol {
+        Protocol::OpenAi => "openai",
+        Protocol::Anthropic => "anthropic",
+    };
+    println!("mock 网关已启动：协议={name}，base_url=http://127.0.0.1:{port}/v1（Ctrl+C 退出）");
+    println!(
+        "示例：qihive --provider {name} --model mock-model --base-url http://127.0.0.1:{port}/v1 --api-key mock-key --print --yolo \"请演示读写文件并执行命令\""
+    );
+    for incoming in listener.incoming() {
+        let mut stream = incoming?;
+        if let Err(err) = handle_connection(protocol, &mut stream) {
+            eprintln!("[mock] 处理请求失败：{err}");
+        }
+    }
+    Ok(())
+}
+
+fn handle_connection(protocol: Protocol, stream: &mut TcpStream) -> io::Result<()> {
+    let request = match read_request(stream)? {
+        Some(value) => value,
+        None => return Ok(()),
+    };
+    let tool_results = count_tool_results(protocol, &request);
+    log_tool_results(protocol, &request);
+    eprintln!("[mock] 收到请求（协议={protocol:?}，已完成工具数={tool_results}）");
+    let (preamble, tool, final_text) = plan_step(tool_results);
+    let chunks = match protocol {
+        Protocol::OpenAi => build_openai_chunks(tool_results, preamble, tool, final_text),
+        Protocol::Anthropic => build_anthropic_chunks(tool_results, preamble, tool, final_text),
+    };
+    let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+    stream.write_all(header.as_bytes())?;
+    stream.flush()?;
+    for chunk in chunks {
+        stream.write_all(chunk.as_bytes())?;
+        stream.flush()?;
+        sleep(Duration::from_millis(35));
+    }
+    Ok(())
+}
+
+fn plan_step(step: usize) -> (&'static str, Option<(&'static str, Value)>, &'static str) {
+    let shell_command = if cfg!(windows) {
+        "Get-Content -Raw -Encoding UTF8 qihive-demo.txt"
+    } else {
+        "cat qihive-demo.txt"
+    };
+    match step {
+        0 => (
+            "我先创建演示文件。",
+            Some((
+                "write_file",
+                json!({"path": "qihive-demo.txt", "content": "Hello, Qihive!\n"}),
+            )),
+            "",
+        ),
+        1 => (
+            "接着把问候语替换成中文。",
+            Some((
+                "edit_file",
+                json!({
+                    "path": "qihive-demo.txt",
+                    "old_string": "Hello",
+                    "new_string": "你好"
+                }),
+            )),
+            "",
+        ),
+        2 => (
+            "读取文件确认修改结果。",
+            Some(("read_file", json!({"path": "qihive-demo.txt"}))),
+            "",
+        ),
+        3 => (
+            "执行命令查看文件内容。",
+            Some((
+                "run_shell",
+                json!({"command": shell_command, "timeout_secs": 15}),
+            )),
+            "",
+        ),
+        _ => (
+            "",
+            None,
+            "已完成端到端演示：写入并编辑了 qihive-demo.txt，读取文件并执行命令验证了内容。",
+        ),
+    }
+}
+
+fn read_request(stream: &mut TcpStream) -> io::Result<Option<Value>> {
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut temp = [0u8; 4096];
+    let header_end = loop {
+        if let Some(position) = find_bytes(&buffer, b"\r\n\r\n") {
+            break position;
+        }
+        let count = stream.read(&mut temp)?;
+        if count == 0 {
+            return Ok(None);
+        }
+        buffer.extend_from_slice(&temp[..count]);
+    };
+    let head = String::from_utf8_lossy(&buffer[..header_end]).to_string();
+    let content_length = head
+        .lines()
+        .skip(1)
+        .find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            if key.trim().eq_ignore_ascii_case("content-length") {
+                value.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+    let body_start = header_end + 4;
+    while buffer.len() < body_start + content_length {
+        let count = stream.read(&mut temp)?;
+        if count == 0 {
+            break;
+        }
+        buffer.extend_from_slice(&temp[..count]);
+    }
+    let body_end = (body_start + content_length).min(buffer.len());
+    let value = serde_json::from_slice(&buffer[body_start..body_end]).unwrap_or_else(|_| json!({}));
+    Ok(Some(value))
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn count_tool_results(protocol: Protocol, request: &Value) -> usize {
+    let Some(messages) = request.get("messages").and_then(Value::as_array) else {
+        return 0;
+    };
+    match protocol {
+        Protocol::OpenAi => messages
+            .iter()
+            .filter(|message| message.get("role").and_then(Value::as_str) == Some("tool"))
+            .count(),
+        Protocol::Anthropic => messages
+            .iter()
+            .filter_map(|message| message.get("content").and_then(Value::as_array))
+            .flatten()
+            .filter(|block| block.get("type").and_then(Value::as_str) == Some("tool_result"))
+            .count(),
+    }
+}
+
+fn log_tool_results(protocol: Protocol, request: &Value) {
+    let Some(messages) = request.get("messages").and_then(Value::as_array) else {
+        return;
+    };
+    match protocol {
+        Protocol::OpenAi => {
+            for message in messages {
+                if message.get("role").and_then(Value::as_str) == Some("tool") {
+                    let content = message.get("content").and_then(Value::as_str).unwrap_or("");
+                    eprintln!("[mock] 工具结果：{}", preview(content));
+                }
+            }
+        }
+        Protocol::Anthropic => {
+            for message in messages {
+                if let Some(blocks) = message.get("content").and_then(Value::as_array) {
+                    for block in blocks {
+                        if block.get("type").and_then(Value::as_str) == Some("tool_result") {
+                            let content =
+                                block.get("content").and_then(Value::as_str).unwrap_or("");
+                            eprintln!("[mock] 工具结果：{}", preview(content));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn preview(text: &str) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut result: String = collapsed.chars().take(160).collect();
+    if collapsed.chars().count() > 160 {
+        result.push('…');
+    }
+    result
+}
+
+fn split_text(text: &str, chunk_chars: usize) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    chars
+        .chunks(chunk_chars.max(1))
+        .map(|chunk| chunk.iter().collect())
+        .collect()
+}
+
+fn sse_data(value: Value) -> String {
+    format!("data: {value}\n\n")
+}
+
+fn sse_event(name: &str, value: Value) -> String {
+    format!("event: {name}\ndata: {value}\n\n")
+}
+
+fn build_openai_chunks(
+    step: usize,
+    preamble: &str,
+    tool: Option<(&str, Value)>,
+    final_text: &str,
+) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let input_tokens = 120 + step as u64 * 40;
+    if let Some((name, arguments)) = tool {
+        if !preamble.is_empty() {
+            chunks.push(sse_data(json!({
+                "choices": [{"index": 0, "delta": {"role": "assistant", "content": preamble}}]
+            })));
+        }
+        let call_id = format!("call_demo_{step}");
+        chunks.push(sse_data(json!({
+            "choices": [{"index": 0, "delta": {"tool_calls": [{
+                "index": 0,
+                "id": call_id,
+                "type": "function",
+                "function": {"name": name, "arguments": ""}
+            }]}}]
+        })));
+        let argument_text = arguments.to_string();
+        let parts = split_text(&argument_text, (argument_text.chars().count() / 2).max(1));
+        for part in &parts {
+            chunks.push(sse_data(json!({
+                "choices": [{"index": 0, "delta": {"tool_calls": [{
+                    "index": 0,
+                    "function": {"arguments": part}
+                }]}}]
+            })));
+        }
+        chunks.push(sse_data(json!({
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]
+        })));
+        chunks.push(sse_data(json!({
+            "choices": [],
+            "usage": {"prompt_tokens": input_tokens, "completion_tokens": 45 + step as u64 * 12}
+        })));
+    } else {
+        for part in split_text(final_text, 8) {
+            chunks.push(sse_data(json!({
+                "choices": [{"index": 0, "delta": {"content": part}}]
+            })));
+        }
+        chunks.push(sse_data(json!({
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+        })));
+        chunks.push(sse_data(json!({
+            "choices": [],
+            "usage": {"prompt_tokens": input_tokens, "completion_tokens": 36}
+        })));
+    }
+    chunks.push("data: [DONE]\n\n".to_string());
+    chunks
+}
+
+fn build_anthropic_chunks(
+    step: usize,
+    preamble: &str,
+    tool: Option<(&str, Value)>,
+    final_text: &str,
+) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let input_tokens = 130 + step as u64 * 40;
+    chunks.push(sse_event(
+        "message_start",
+        json!({
+            "type": "message_start",
+            "message": {
+                "id": format!("msg_demo_{step}"),
+                "type": "message",
+                "role": "assistant",
+                "content": [],
+                "model": "mock-claude",
+                "stop_reason": null,
+                "stop_sequence": null,
+                "usage": {"input_tokens": input_tokens, "output_tokens": 1}
+            }
+        }),
+    ));
+    if let Some((name, arguments)) = tool {
+        if !preamble.is_empty() {
+            chunks.push(sse_event(
+                "content_block_start",
+                json!({
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {"type": "text", "text": ""}
+                }),
+            ));
+            chunks.push(sse_event(
+                "content_block_delta",
+                json!({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "text_delta", "text": preamble}
+                }),
+            ));
+            chunks.push(sse_event(
+                "content_block_stop",
+                json!({"type": "content_block_stop", "index": 0}),
+            ));
+        }
+        chunks.push(sse_event(
+            "content_block_start",
+            json!({
+                "type": "content_block_start",
+                "index": 1,
+                "content_block": {
+                    "type": "tool_use",
+                    "id": format!("toolu_demo_{step}"),
+                    "name": name,
+                    "input": {}
+                }
+            }),
+        ));
+        let argument_text = arguments.to_string();
+        let parts = split_text(&argument_text, (argument_text.chars().count() / 2).max(1));
+        for part in &parts {
+            chunks.push(sse_event(
+                "content_block_delta",
+                json!({
+                    "type": "content_block_delta",
+                    "index": 1,
+                    "delta": {"type": "input_json_delta", "partial_json": part}
+                }),
+            ));
+        }
+        chunks.push(sse_event(
+            "content_block_stop",
+            json!({"type": "content_block_stop", "index": 1}),
+        ));
+        chunks.push(sse_event(
+            "message_delta",
+            json!({
+                "type": "message_delta",
+                "delta": {"stop_reason": "tool_use", "stop_sequence": null},
+                "usage": {"output_tokens": 45 + step as u64 * 12}
+            }),
+        ));
+    } else {
+        chunks.push(sse_event(
+            "content_block_start",
+            json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "text", "text": ""}
+            }),
+        ));
+        for part in split_text(final_text, 8) {
+            chunks.push(sse_event(
+                "content_block_delta",
+                json!({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "text_delta", "text": part}
+                }),
+            ));
+        }
+        chunks.push(sse_event(
+            "content_block_stop",
+            json!({"type": "content_block_stop", "index": 0}),
+        ));
+        chunks.push(sse_event(
+            "message_delta",
+            json!({
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn", "stop_sequence": null},
+                "usage": {"output_tokens": 30}
+            }),
+        ));
+    }
+    chunks.push(sse_event("message_stop", json!({"type": "message_stop"})));
+    chunks
+}
