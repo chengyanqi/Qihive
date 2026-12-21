@@ -68,6 +68,10 @@ fn merge_plan_cli(root: &Cli, args: &PlanArgs) -> Cli {
     let mut merged = root.clone();
     merged.provider = args.provider.or(root.provider);
     merged.model = args.model.clone().or_else(|| root.model.clone());
+    merged.planner_model = args
+        .planner_model
+        .clone()
+        .or_else(|| root.planner_model.clone());
     merged.base_url = args.base_url.clone().or_else(|| root.base_url.clone());
     merged.api_key = args.api_key.clone().or_else(|| root.api_key.clone());
     merged.cwd = args.cwd.clone().or_else(|| root.cwd.clone());
@@ -125,7 +129,7 @@ async fn generate_plan(
         config.provider,
         &config.base_url,
         &api_key,
-        &config.model,
+        &config.planner_model,
     );
     let input_options = PlanInputOptions {
         agents: args.agents,

@@ -3,7 +3,9 @@
 //! M1.3 默认不自动合并到用户分支，报告与补丁用于人工审查；
 //! 报告完整展示 Verifier 结论、检查项、问题与返工反馈。
 
-use super::model::{Plan, RunMeta, RunStatus, RunSummary, TaskSnapshot, TaskSummary};
+use super::model::{
+    ModelRoles, Plan, RoleUsage, RunMeta, RunStatus, RunSummary, TaskSnapshot, TaskSummary,
+};
 
 /// 根据计划、任务快照与运行状态构建 `RunSummary`
 pub fn build_run_summary(
@@ -37,6 +39,9 @@ pub fn build_run_summary(
         total_tokens,
         total_turns,
         duration_ms,
+        models: ModelRoles::shared(run.model.clone()),
+        role_usage: RoleUsage::default(),
+        merge: None,
         integration_branch: None,
         report_path,
         patches_dir,
@@ -74,6 +79,7 @@ pub fn render_report_markdown(
     output.push_str(&render_plan_section(plan));
     output.push_str(&render_task_table(summary));
     output.push_str(&render_task_details(plan, tasks));
+    output.push_str(&render_merge_section(summary));
     output.push_str(&render_artifacts(run, summary));
     output
 }
@@ -96,15 +102,39 @@ fn render_overview(run: &RunMeta, summary: &RunSummary) -> String {
         "- **Provider / 模型**：{} / {}\n",
         run.provider, run.model
     ));
+    let models = &summary.models;
+    text.push_str(&format!(
+        "- **角色模型**：Planner=`{}`，Worker=`{}`，Verifier=`{}`\n",
+        if models.planner.is_empty() {
+            run.model.as_str()
+        } else {
+            models.planner.as_str()
+        },
+        if models.worker.is_empty() {
+            run.model.as_str()
+        } else {
+            models.worker.as_str()
+        },
+        if models.verifier.is_empty() {
+            run.model.as_str()
+        } else {
+            models.verifier.as_str()
+        }
+    ));
     text.push_str(&format!(
         "- **Worker 并发**：配置上限 {}（多 Worker 并发与写范围冲突串行化）\n",
         run.agents
     ));
     text.push_str(&format!(
-        "- **耗时 / 用量**：{} ms，{} 轮模型调用，{} tokens\n",
-        summary.duration_ms, summary.total_turns, summary.total_tokens
+        "- **耗时 / 用量**：{} ms，{} 轮模型调用，{} tokens（Planner {} / Worker {} / Verifier {}）\n",
+        summary.duration_ms,
+        summary.total_turns,
+        summary.total_tokens,
+        summary.role_usage.planner_tokens,
+        summary.role_usage.worker_tokens,
+        summary.role_usage.verifier_tokens
     ));
-    text.push_str("- **阶段说明**：M1.3 已启用独立 Verifier（静态检查 + 命令校验 + 只读 LLM 审查 / Composite）；校验失败时在同一 worktree/分支/会话携带反馈自动返工，校验结果完整写入 `tasks/<id>/verifications/` 与 `summary.json`。无可用校验能力时会明确标记 `degraded`。\n\n");
+    text.push_str("- **阶段说明**：M1.5 支持角色模型分离（`--planner-model` / `--verifier-model`）、`--merge-strategy integration` 集成分支合并、`qihive diff` 与 `--plan-review`；独立 Verifier（静态检查 + 命令校验 + 只读 LLM 审查 / Composite）失败时在同一 worktree/分支/会话携带反馈自动返工，校验结果完整写入 `tasks/<id>/verifications/` 与 `summary.json`。无可用校验能力时会明确标记 `degraded`。\n\n");
     text
 }
 
@@ -322,6 +352,101 @@ fn render_verification_summary(verification: &super::model::VerificationResult) 
     text
 }
 
+fn render_merge_section(summary: &RunSummary) -> String {
+    let Some(report) = &summary.merge else {
+        return String::new();
+    };
+    let mut text = String::from("## 集成合并\n\n");
+    text.push_str(&format!(
+        "- **合并策略**：{}（`{}`）\n",
+        report.strategy.label(),
+        report.strategy.as_str()
+    ));
+    text.push_str(&format!(
+        "- **集成分支**：`{}`（基线 `{}`）\n",
+        report.integration_branch,
+        short_sha(&report.base_commit)
+    ));
+    if report.merged_tasks.is_empty() {
+        text.push_str("- **已合并任务**：无\n");
+    } else {
+        text.push_str("- **已合并任务**（按拓扑顺序）：\n");
+        for task in &report.merged_tasks {
+            let commit = task
+                .commit_sha
+                .as_deref()
+                .map(short_sha)
+                .unwrap_or_else(|| "无新提交".to_string());
+            text.push_str(&format!(
+                "  - `{}`（分支 `{}`，状态：{}，提交 `{}`）\n",
+                task.task_id,
+                task.branch,
+                task.status.label(),
+                commit
+            ));
+        }
+    }
+    if !report.skipped_tasks.is_empty() {
+        text.push_str("- **跳过任务**：\n");
+        for skipped in &report.skipped_tasks {
+            text.push_str(&format!(
+                "  - `{}`（分支 {}）：{}\n",
+                skipped.task_id,
+                skipped
+                    .branch
+                    .as_deref()
+                    .map(|branch| format!("`{branch}`"))
+                    .unwrap_or_else(|| "无".to_string()),
+                skipped.reason
+            ));
+        }
+    }
+    if report.has_conflicts() {
+        text.push_str(&format!(
+            "- **合并冲突**（{} 个任务，退出码 5）：\n",
+            report.conflicts.len()
+        ));
+        for conflict in &report.conflicts {
+            text.push_str(&format!(
+                "  - 任务 `{}`（分支 `{}`）冲突文件：{}\n",
+                conflict.task_id,
+                conflict.branch,
+                if conflict.files.is_empty() {
+                    "（未知）".to_string()
+                } else {
+                    conflict
+                        .files
+                        .iter()
+                        .map(|file| format!("`{file}`"))
+                        .collect::<Vec<_>>()
+                        .join("、")
+                }
+            ));
+            for line in conflict.message.lines().take(20) {
+                text.push_str(&format!("    > {line}\n"));
+            }
+        }
+    } else {
+        text.push_str("- **合并冲突**：无\n");
+    }
+    if !report.errors.is_empty() {
+        text.push_str("- **合并错误**：\n");
+        for error in &report.errors {
+            text.push_str(&format!("  - {error}\n"));
+        }
+    }
+    if !report.diff_stat.trim().is_empty() {
+        text.push_str("- **集成分支变更统计**：\n\n```\n");
+        text.push_str(report.diff_stat.trim_end());
+        text.push_str("\n```\n");
+    }
+    if let Some(path) = &report.integration_diff_path {
+        text.push_str(&format!("- **集成分支补丁**：`{path}`\n"));
+    }
+    text.push('\n');
+    text
+}
+
 fn render_artifacts(run: &RunMeta, summary: &RunSummary) -> String {
     let mut text = String::from("## 产物与后续操作\n\n");
     if let Some(path) = &summary.report_path {
@@ -338,10 +463,21 @@ fn render_artifacts(run: &RunMeta, summary: &RunSummary) -> String {
             ));
         }
     }
-    text.push_str(&format!(
-        "\n> 默认策略：不自动合并到 `{}` 或任何用户分支，不执行 git push / reset。请人工审查补丁与分支后再决定合并方式。\n",
-        run.current_branch
-    ));
+    if let Some(report) = &summary.merge {
+        text.push_str(&format!(
+            "- 集成分支：`{}`（仅 qihive/* 分支，未修改 `{}`，未 push）\n",
+            report.integration_branch, run.current_branch
+        ));
+        text.push_str(&format!(
+            "\n> 合并策略：`integration`，已尝试将成功任务分支合并到 `{}`；未修改 `{}`，未执行 git push / reset。冲突或失败信息见上方「集成合并」章节。\n",
+            report.integration_branch, run.current_branch
+        ));
+    } else {
+        text.push_str(&format!(
+            "\n> 默认策略：不自动合并到 `{}` 或任何用户分支，不执行 git push / reset。请人工审查补丁与分支后再决定合并方式。\n",
+            run.current_branch
+        ));
+    }
     text
 }
 

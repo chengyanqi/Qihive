@@ -4,6 +4,7 @@ pub mod agent;
 pub mod cli;
 pub mod cluster;
 pub mod config;
+pub mod diff_command;
 pub mod error;
 pub mod event;
 pub mod plan_command;

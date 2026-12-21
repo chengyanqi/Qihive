@@ -2052,7 +2052,10 @@ impl LlmPlanner {
                     ));
                 }
                 Err(ProviderCallError::Other(message)) => {
-                    return Err(AppError::msg(format!("Planner 模型调用失败：{message}")));
+                    return Err(AppError::msg(format!(
+                        "Planner 模型调用失败（模型 {}）：{message}",
+                        self.provider.model()
+                    )));
                 }
             }
         }
@@ -2067,9 +2070,10 @@ impl LlmPlanner {
             .await
             .map_err(|error| match error {
                 ProviderCallError::ToolChoiceUnsupported(message)
-                | ProviderCallError::Other(message) => {
-                    AppError::msg(format!("Planner 模型调用失败：{message}"))
-                }
+                | ProviderCallError::Other(message) => AppError::msg(format!(
+                    "Planner 模型调用失败（模型 {}）：{message}",
+                    self.provider.model()
+                )),
             })
     }
 

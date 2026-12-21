@@ -18,8 +18,9 @@ use crate::cli::{AttachArgs, CleanArgs, Cli, ResumeArgs, RunsArgs};
 use crate::cluster::{
     build_worker_shell_policy, build_worker_tool_registry, detect_verify_commands, runs_dir,
     shared_bus, BudgetLedger, ClusterEvent, CompositeVerifier, DagScheduler, GitWorktreeManager,
-    LlmVerifier, Plan, PlanInput, RunMeta, RunSnapshot, RunStatus, RunStore, TaskId, Verifier,
-    VerifyCommandPolicy, VerifyMode, VerifySettings, WorkerEngine, WorktreeManager,
+    LlmVerifier, MergeStrategy, ModelRoles, Plan, PlanInput, RunMeta, RunSnapshot, RunStatus,
+    RunStore, TaskId, Verifier, VerifyCommandPolicy, VerifyMode, VerifySettings, WorkerEngine,
+    WorktreeManager,
 };
 use crate::config::{
     config_file_path, load_file_config, process_env_map, resolve_config, AppConfig,
@@ -28,7 +29,7 @@ use crate::error::{AppError, AppResult};
 use crate::event::AgentEvent;
 use crate::provider::ProviderKind;
 use crate::run_command::{
-    build_worker_provider, exit_code_for_status, finalize_failed_run, print_run_output,
+    build_role_providers, exit_code_for_summary, finalize_failed_run, print_run_output,
 };
 use crate::util::{format_utc, now_unix};
 
@@ -73,6 +74,8 @@ pub fn reconstruct_budget_inputs(
         }
     }
     let run_tokens = snapshot.total_tokens.max(latest_budget_total);
+    let planner_tokens = snapshot.planner_tokens;
+    let verifier_tokens = snapshot.verifier_tokens;
     let persisted_tasks = store.load_tasks()?;
     let mut task_tokens: BTreeMap<TaskId, u64> = BTreeMap::new();
     let task_ids = plan.tasks.iter().map(|task| task.id.clone()).chain(
@@ -92,7 +95,7 @@ pub fn reconstruct_budget_inputs(
             task_tokens.insert(task_id, used);
         }
     }
-    Ok((run_tokens, task_tokens, 0, 0))
+    Ok((run_tokens, task_tokens, planner_tokens, verifier_tokens))
 }
 
 /// `qihive resume <RUN_ID>`：恢复一次未完成/取消/预算耗尽的 Run。
@@ -125,11 +128,12 @@ pub async fn run_resume_command(args: &ResumeArgs, root: &Cli, home: &Path) -> A
     let effective = build_resume_context(args, root, home, &store, &snapshot, &plan)?;
     let ResumeContext {
         config,
-        provider,
+        worker_provider,
         ledger,
         budget,
         run_meta,
         keep_worktrees,
+        merge_strategy,
         verify_settings,
         verifier,
         tools,
@@ -155,7 +159,7 @@ pub async fn run_resume_command(args: &ResumeArgs, root: &Cli, home: &Path) -> A
     })?;
 
     let worker = WorkerEngine::new(
-        provider,
+        worker_provider,
         tools,
         home.to_path_buf(),
         config.provider.label(),
@@ -177,7 +181,13 @@ pub async fn run_resume_command(args: &ResumeArgs, root: &Cli, home: &Path) -> A
     )
     .with_verifier(verifier)
     .with_verify_settings(verify_settings)
-    .with_initial_elapsed_secs(elapsed_offset_secs);
+    .with_initial_elapsed_secs(elapsed_offset_secs)
+    .with_integration(merge_strategy, home.to_path_buf())
+    .with_role_models(ModelRoles {
+        worker: config.model.clone(),
+        planner: config.planner_model.clone(),
+        verifier: config.verifier_model.clone(),
+    });
 
     let use_tui = !args.print
         && !args.json
@@ -236,7 +246,7 @@ pub async fn run_resume_command(args: &ResumeArgs, root: &Cli, home: &Path) -> A
             if !use_tui {
                 print_run_output(&summary, args.json)?;
             }
-            Ok(exit_code_for_status(summary.status))
+            Ok(exit_code_for_summary(&summary))
         }
         Err(err) => {
             let _ = finalize_failed_run(
@@ -256,11 +266,12 @@ pub async fn run_resume_command(args: &ResumeArgs, root: &Cli, home: &Path) -> A
 
 struct ResumeContext {
     config: AppConfig,
-    provider: Arc<dyn crate::provider::Provider>,
+    worker_provider: Arc<dyn crate::provider::Provider>,
     ledger: Arc<BudgetLedger>,
     budget: crate::cluster::RunBudget,
     run_meta: RunMeta,
     keep_worktrees: bool,
+    merge_strategy: MergeStrategy,
     verify_settings: VerifySettings,
     verifier: Arc<dyn Verifier>,
     tools: Arc<crate::tools::ToolRegistry>,
@@ -319,9 +330,10 @@ fn build_resume_context(
     let allow_shell = snapshot.allow_shell || args.allow_shell;
     let allow_planner_commands = snapshot.allow_planner_commands || args.allow_planner_commands;
     let keep_worktrees = snapshot.keep_worktrees || args.keep_worktrees;
+    let merge_strategy = args.merge_strategy.unwrap_or(snapshot.merge_strategy);
 
-    let config = resolve_resume_config(args, root, home, &repo_root, &snapshot.meta)?;
-    let provider = build_worker_provider(&config)?;
+    let config = resolve_resume_config(args, root, home, &repo_root, snapshot)?;
+    let providers = build_role_providers(&config)?;
     let mut run_meta = snapshot.meta.clone();
     run_meta.agents = effective_budget.max_agents;
     run_meta.max_attempts = effective_budget.max_attempts;
@@ -358,7 +370,7 @@ fn build_resume_context(
         detected_commands,
         verifier_max_tokens: effective_budget.verifier_max_tokens,
     };
-    let verifier = build_verifier_for_mode(verify_mode, &config, home, provider.clone());
+    let verifier = build_verifier_for_mode(verify_mode, &config, home, providers.verifier.clone());
     let mut updated_snapshot = snapshot.clone();
     updated_snapshot.meta = run_meta.clone();
     updated_snapshot.status = RunStatus::Running;
@@ -369,6 +381,11 @@ fn build_resume_context(
     updated_snapshot.allow_shell = allow_shell;
     updated_snapshot.allow_planner_commands = allow_planner_commands;
     updated_snapshot.keep_worktrees = keep_worktrees;
+    updated_snapshot.merge_strategy = merge_strategy;
+    updated_snapshot.planner_model = Some(config.planner_model.clone());
+    updated_snapshot.verifier_model = Some(config.verifier_model.clone());
+    updated_snapshot.planner_tokens = planner_tokens;
+    updated_snapshot.verifier_tokens = verifier_tokens;
     let started_at_unix = updated_snapshot.started_at_unix.unwrap_or_else(now_unix);
     updated_snapshot.started_at_unix = Some(started_at_unix);
     {
@@ -378,11 +395,12 @@ fn build_resume_context(
     let elapsed_offset_secs = now_unix().saturating_sub(started_at_unix);
     Ok(ResumeContext {
         config,
-        provider,
+        worker_provider: providers.worker,
         ledger: Arc::new(ledger),
         budget: effective_budget,
         run_meta,
         keep_worktrees,
+        merge_strategy,
         verify_settings,
         verifier,
         tools,
@@ -395,8 +413,9 @@ fn resolve_resume_config(
     root: &Cli,
     home: &Path,
     repo_root: &Path,
-    meta: &RunMeta,
+    snapshot: &RunSnapshot,
 ) -> AppResult<AppConfig> {
+    let meta = &snapshot.meta;
     let file_config = load_file_config(&config_file_path(home))?;
     let env_map = process_env_map();
     let env_reader = |key: &str| env_map.get(key).cloned();
@@ -410,6 +429,16 @@ fn resolve_resume_config(
         .clone()
         .or_else(|| root.model.clone())
         .or_else(|| Some(meta.model.clone()));
+    merged.planner_model = args
+        .planner_model
+        .clone()
+        .or_else(|| root.planner_model.clone())
+        .or_else(|| snapshot.planner_model.clone());
+    merged.verifier_model = args
+        .verifier_model
+        .clone()
+        .or_else(|| root.verifier_model.clone())
+        .or_else(|| snapshot.verifier_model.clone());
     merged.base_url = args.base_url.clone().or_else(|| root.base_url.clone());
     merged.api_key = args.api_key.clone().or_else(|| root.api_key.clone());
     merged.cwd = Some(repo_root.to_path_buf());
@@ -432,7 +461,7 @@ fn build_verifier_for_mode(
         let llm = LlmVerifier::new(
             provider,
             config.provider.label(),
-            config.model.clone(),
+            config.verifier_model.clone(),
             home.to_path_buf(),
         );
         composite = composite.with_llm(Arc::new(llm));

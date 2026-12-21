@@ -345,6 +345,8 @@ AppState（纯状态机，可单元测试）
 ```text
 provider   : CLI --provider > QIHIVE_PROVIDER > file.provider > OpenAi
 model      : CLI --model    > QIHIVE_MODEL    > file.model    > provider.default_model()
+planner    : CLI --planner-model > QIHIVE_PLANNER_MODEL > file.planner_model > model
+verifier   : CLI --verifier-model > QIHIVE_VERIFIER_MODEL > file.verifier_model > model
 base_url   : CLI --base-url > QIHIVE_BASE_URL > file.base_url > provider.default_base_url()
 api_key    : CLI --api-key  > QIHIVE_API_KEY  > OPENAI_API_KEY / ANTHROPIC_API_KEY > file.api_key
 yolo       : CLI --yolo     > QIHIVE_YOLO     > file.yolo     > false
@@ -403,9 +405,9 @@ M1 不需要修改 `Provider`、`Tool` 与 `SingleAgent` 的核心循环：调�
 
 ---
 
-## 13. M1 集群架构（M1.0–M1.4）
+## 13. M1 集群架构（M1.0–M1.5）
 
-M1 在保留 M0 单 Agent 内核与顶层 `--print`/TUI 入口的前提下，新增 `qihive plan` 与 `qihive run` 子命令及 `src/cluster/` 模块：
+M1 在保留 M0 单 Agent 内核与顶层 `--print`/TUI 入口的前提下，新增 `qihive plan`、`qihive run`、`qihive diff` 等子命令及 `src/cluster/` 模块：
 
 - **规划（M1.0）**：`cluster/planner.rs` 通过强制 `submit_plan` 工具调用生成结构化 DAG 计划，本地严格校验字段、路径、依赖环、写范围与校验命令白名单/黑名单；支持文本 JSON 回退、修复重试、单任务降级或 abort；`PlanInput` 收集 git 上下文与探测校验命令；`qihive plan` 只规划不执行。
 - **工作区与持久化（M1.1）**：`cluster/worktree.rs`（`GitWorktreeManager`）负责独立 worktree/分支 `qihive/<run-id>/<task-id>`、依赖基线合并、快照提交（固定身份、禁用 hooks/签名）、diff/补丁与清理；`cluster/store.rs`（`RunStore`）负责 `runs/<run-id>/` 下 `run.json`、`plan.json`、`events.jsonl`、`tasks/<id>/task.json`、`verifications/`、`patches/`、`planner/` 的原子快照（临时文件 + `sync_all` + rename）与独占文件锁；`cluster/event.rs` 提供先持久化后广播的 `ClusterEventBus`、`WorkerEventSink`、`BusPlannerObserver`。
@@ -414,3 +416,9 @@ M1 在保留 M0 单 Agent 内核与顶层 `--print`/TUI 入口的前提下，新
 - **恢复、完整 CLI 与 TUI（M1.4）**：
   - `RunSnapshot` 持久化预算与校验/Shell 选项及首次启动时间；`resume_command.rs` 实现 `resume`/`runs`/`attach`/`clean`，其中 `resume` 使用 `RunStore::open_existing` 文件锁、重建预算账本（预算不重置、告警标记不重复、90% 软限制跨 resume 保持暂停直到 `--extend-budget`）、通过 `WorktreeManager::reconcile`/`recover_lease` 对账并从分支恢复缺失 worktree；`DagScheduler::resume` 按任务快照恢复 Completed（不重跑）、Running/Cancelled（WIP 快照后返工）、Verifying（复用完整结果或重跑校验）、Reworking（沿用 feedback）等状态，事件序号续写并追加 `RunResumed`。
   - `src/tui/cluster.rs` 提供 `ClusterAppState` 与 `draw_cluster`：顶部预算/墙钟/活跃状态栏、左侧任务 DAG、右上实时输出、右下校验/补丁/历史视图、底部事件日志、退出确认弹窗；TTY 下 `run`/`resume` 自动启用并通过 `run_tui_with_scheduler` 与调度器同进程运行；`c` 通过 `TaskCancelRegistry` 取消单任务，`C` 取消整个 Run，`Ctrl+Q`/`q` 运行中确认后协作取消并保存快照。`attach` 以只读方式回放历史事件。
+- **角色模型、集成分支、diff 与计划确认（M1.5）**：
+  - **角色模型分离**：`config.rs` 解析 `planner_model`/`verifier_model`（CLI > 环境变量 > config.toml > 回退 `model`）；`run_command::build_role_providers` 为 Planner / Worker / Verifier 分别创建 Provider，`LlmPlanner`、`WorkerEngine`、`LlmVerifier` 各自使用对应模型；`BudgetLedger` 增加 `worker_used()` 与 `role_usage()`（Worker = Run 总量 - Planner - Verifier），`RunSummary` 增加 `models: ModelRoles` 与 `role_usage: RoleUsage`，`RunSnapshot` 持久化角色模型与 Planner/Verifier 用量，恢复时沿用；`report.md` 与 CLI 摘要展示角色模型/用量；错误提示包含角色与模型名。
+  - **集成合并**：`cluster/integration.rs` 的 `integrate_run` 在调度器 `finalize` 阶段按 DAG 拓扑顺序把 `Completed` 任务分支合并到 `qihive/integration/<run-id>`。合并只在 `<QIHIVE_HOME>/worktrees/<run-id>/integration-merge` 临时 worktree 内执行（固定 git 身份、禁用 hooks/签名），结束后移除临时 worktree 并保留集成分支；绝不修改 main 或用户当前分支，不 push。冲突时执行 `git merge --abort`，记录 `MergeConflict { task_id, branch, files, message }` 后继续尝试其余分支；`MergeReport` 写入 `summary.json.merge` 并在 `report.md`「集成合并」章节展示，同时导出 `integration.diff` 与 `diff_stat`。存在冲突时 `exit_code_for_summary` 返回退出码 5；默认 `MergeStrategy::None` 不创建任何集成分支。
+  - **`qihive diff`**：`diff_command.rs` 只读访问 `runs/<run-id>/`：整 Run 优先展示 `integration.diff`，否则按拓扑顺序拼接任务补丁；`--task` 展示单任务补丁；`--stat` 解析 unified diff 输出按文件增删统计；`--output/--export` 导出原始补丁；不获取 Run 文件锁。
+  - **计划确认**：`run_command::prompt_plan_review` 在规划完成、创建 worktree 之前把计划摘要输出到 stderr 并读取 `y/yes/是`；非交互场景（stdin/stdout 非 TTY 或 `--json`）未指定 `--yes` 返回 `NonInteractive`；拒绝/未确认时以 `RunStatus::Cancelled` + 错误码 `plan_rejected` 收尾并返回退出码 6，不创建 worktree、不执行任务。
+  - **TUI 打磨**：`ClusterAppState` 新增 `single_task_view` 与 `DetailView::{Output, Verification, Patch, History}`；`Tab` 切换单任务聚焦视图，数字键 `1`～`4` 直达对应视图，`v` 循环切换；任务列表与输出/校验面板展示错误码与摘要；窄终端（宽度 < 96）自动改为纵向堆叠，顶部状态栏在宽度 < 80 时切换紧凑模式，极小终端显示尺寸提示。

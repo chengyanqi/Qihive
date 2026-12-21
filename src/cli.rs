@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 
-use crate::cluster::{PlannerFallback, VerifyMode};
+use crate::cluster::{MergeStrategy, PlannerFallback, VerifyMode};
 use crate::provider::ProviderKind;
 
 /// Qihive：低开销、高性能的编码 Agent 集群工具（M0 单 Agent 内核）
@@ -26,6 +26,14 @@ pub struct Cli {
     /// 模型名称（未指定时使用各协议默认模型）
     #[arg(long, value_name = "MODEL")]
     pub model: Option<String>,
+
+    /// Planner 角色模型（未指定时回退到 --model）
+    #[arg(long, value_name = "MODEL")]
+    pub planner_model: Option<String>,
+
+    /// Verifier 角色模型（未指定时回退到 --model）
+    #[arg(long, value_name = "MODEL")]
+    pub verifier_model: Option<String>,
 
     /// 服务根地址（默认已包含 /v1，例如 https://api.openai.com/v1）
     #[arg(long, value_name = "URL")]
@@ -91,6 +99,8 @@ pub enum Commands {
     Attach(AttachArgs),
     /// 清理 Run 残留 worktree（默认保留分支与补丁）
     Clean(CleanArgs),
+    /// 查看某次 Run / 某任务的改动（diff），支持统计与导出补丁
+    Diff(DiffArgs),
 }
 
 /// `qihive run` 参数（M1.3 多 Worker 并发调度 + 独立 Verifier 与返工闭环）
@@ -100,9 +110,17 @@ pub struct RunArgs {
     #[arg(long, value_enum, value_name = "PROVIDER")]
     pub provider: Option<ProviderKind>,
 
-    /// 模型名称
+    /// 模型名称（Worker 角色模型；未指定时沿用配置链）
     #[arg(long, value_name = "MODEL")]
     pub model: Option<String>,
+
+    /// Planner 角色模型（未指定时回退到 --model）
+    #[arg(long, value_name = "MODEL")]
+    pub planner_model: Option<String>,
+
+    /// Verifier 角色模型（未指定时回退到 --model）
+    #[arg(long, value_name = "MODEL")]
+    pub verifier_model: Option<String>,
 
     /// 服务根地址
     #[arg(long, value_name = "URL")]
@@ -208,6 +226,14 @@ pub struct RunArgs {
     #[arg(long)]
     pub yes: bool,
 
+    /// 运行前展示规划结果并要求交互确认（y/n）；拒绝则不创建 worktree、不执行任务
+    #[arg(long)]
+    pub plan_review: bool,
+
+    /// 合并策略：none（默认，不自动合并）或 integration（合并到 qihive/integration/<run-id>）
+    #[arg(long, value_enum, value_name = "STRATEGY")]
+    pub merge_strategy: Option<MergeStrategy>,
+
     /// 任务描述（未使用 --plan-file 时必填）
     #[arg(value_name = "PROMPT")]
     pub prompt: Vec<String>,
@@ -227,6 +253,14 @@ pub struct ResumeArgs {
     /// 模型名称覆盖
     #[arg(long, value_name = "MODEL")]
     pub model: Option<String>,
+
+    /// Planner 角色模型覆盖
+    #[arg(long, value_name = "MODEL")]
+    pub planner_model: Option<String>,
+
+    /// Verifier 角色模型覆盖
+    #[arg(long, value_name = "MODEL")]
+    pub verifier_model: Option<String>,
 
     /// 服务根地址覆盖
     #[arg(long, value_name = "URL")]
@@ -272,6 +306,10 @@ pub struct ResumeArgs {
     #[arg(long)]
     pub keep_worktrees: bool,
 
+    /// 覆盖合并策略（未指定时沿用 Run 持久化配置）
+    #[arg(long, value_enum, value_name = "STRATEGY")]
+    pub merge_strategy: Option<MergeStrategy>,
+
     /// 非交互输出运行摘要
     #[arg(long)]
     pub print: bool,
@@ -288,6 +326,8 @@ impl ResumeArgs {
             run_id: run_id.to_string(),
             provider: args.provider,
             model: args.model.clone(),
+            planner_model: args.planner_model.clone(),
+            verifier_model: args.verifier_model.clone(),
             base_url: args.base_url.clone(),
             api_key: args.api_key.clone(),
             agents: args.agents,
@@ -299,6 +339,7 @@ impl ResumeArgs {
             allow_planner_commands: args.allow_planner_commands,
             extend_budget: args.extend_budget,
             keep_worktrees: args.keep_worktrees,
+            merge_strategy: args.merge_strategy,
             print: args.print,
             json: args.json,
         }
@@ -337,6 +378,26 @@ pub struct CleanArgs {
     pub all: bool,
 }
 
+/// `qihive diff` 参数：查看 Run / 任务改动并导出补丁
+#[derive(Debug, Clone, Args)]
+pub struct DiffArgs {
+    /// 要查看的 Run ID
+    #[arg(value_name = "RUN_ID")]
+    pub run_id: String,
+
+    /// 仅查看指定任务（默认展示整个 Run：优先集成分支 diff，否则合并全部任务补丁）
+    #[arg(long, value_name = "TASK_ID")]
+    pub task: Option<String>,
+
+    /// 仅输出变更统计（按文件新增/删除行数）
+    #[arg(long)]
+    pub stat: bool,
+
+    /// 导出补丁到指定文件（别名 --export）
+    #[arg(long, visible_alias = "export", value_name = "PATH")]
+    pub output: Option<PathBuf>,
+}
+
 /// `qihive plan` 参数
 #[derive(Debug, Clone, Args)]
 pub struct PlanArgs {
@@ -347,6 +408,10 @@ pub struct PlanArgs {
     /// 模型名称（未指定时沿用顶层参数 / 环境变量 / 配置文件）
     #[arg(long, value_name = "MODEL")]
     pub model: Option<String>,
+
+    /// Planner 角色模型（未指定时回退到 --model）
+    #[arg(long, value_name = "MODEL")]
+    pub planner_model: Option<String>,
 
     /// 服务根地址
     #[arg(long, value_name = "URL")]

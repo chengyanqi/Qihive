@@ -5,7 +5,7 @@
 //! 快照提交、失败重试、预算/墙钟控制、diff-only 校验记录、补丁导出、清理策略）→ 输出 RunSummary。
 
 use std::collections::HashMap;
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
@@ -17,12 +17,12 @@ use crate::cluster::{
     build_run_summary, build_worker_shell_policy, build_worker_tool_registry, collect_plan_input,
     ensure_no_persist_error, load_and_validate_plan_file, render_report_markdown, shared_bus,
     validate_command_safety, BudgetLedger, BusPlannerObserver, ClusterEvent, ClusterEventBus,
-    CompositeVerifier, DagScheduler, GitWorktreeManager, LlmPlanner, LlmVerifier, Plan, PlanInput,
-    PlanInputOptions, PlanMetadata, PlanValidationOptions, Planner, PlannerOptions, RunBudget,
-    RunMeta, RunSnapshot, RunStatus, RunStore, RunSummary, SharedRunStore, Verifier,
-    VerifyCommandPolicy, VerifyMode, VerifySettings, WorkerEngine, WorktreeManager,
-    DEFAULT_MAX_AGENTS, DEFAULT_MAX_ATTEMPTS, DEFAULT_MAX_TASK_SECS, DEFAULT_MAX_TOKENS_PER_TASK,
-    DEFAULT_MAX_TOTAL_TOKENS, DEFAULT_MAX_WALL_SECS, MAX_TASKS_LIMIT,
+    CompositeVerifier, DagScheduler, GitWorktreeManager, LlmPlanner, LlmVerifier, MergeStrategy,
+    ModelRoles, Plan, PlanInput, PlanInputOptions, PlanMetadata, PlanValidationOptions, Planner,
+    PlannerOptions, RunBudget, RunMeta, RunSnapshot, RunStatus, RunStore, RunSummary,
+    SharedRunStore, Verifier, VerifyCommandPolicy, VerifyMode, VerifySettings, WorkerEngine,
+    WorktreeManager, DEFAULT_MAX_AGENTS, DEFAULT_MAX_ATTEMPTS, DEFAULT_MAX_TASK_SECS,
+    DEFAULT_MAX_TOKENS_PER_TASK, DEFAULT_MAX_TOTAL_TOKENS, DEFAULT_MAX_WALL_SECS, MAX_TASKS_LIMIT,
 };
 use crate::config::{
     config_file_path, load_file_config, missing_api_key_message, process_env_map, resolve_config,
@@ -33,7 +33,20 @@ use crate::provider::{build_http_client, create_provider};
 use crate::tools::ToolRegistry;
 use crate::util::{format_utc, make_run_id, now_unix};
 
-/// 执行 `qihive run`，返回进程退出码（0 全成功、1 失败、2 部分成功、3 取消/预算耗尽、4 计划校验失败）
+/// 计划确认被拒绝或非交互未确认时的退出码
+pub const EXIT_PLAN_REJECTED: i32 = 6;
+/// 集成合并发生冲突时的退出码
+pub const EXIT_MERGE_CONFLICT: i32 = 5;
+
+/// 按角色构建 Provider（同一协议/地址/密钥，不同模型名）
+pub(crate) struct RoleProviders {
+    pub planner: Arc<dyn crate::provider::Provider>,
+    pub worker: Arc<dyn crate::provider::Provider>,
+    pub verifier: Arc<dyn crate::provider::Provider>,
+}
+
+/// 执行 `qihive run`，返回进程退出码（0 全成功、1 失败、2 部分成功、3 取消/预算耗尽、
+/// 4 计划校验失败、5 集成合并冲突、6 计划确认被拒绝/非交互未确认）
 pub async fn run_run_command(args: &RunArgs, root: &Cli, home: &Path) -> AppResult<i32> {
     validate_run_cli(args)?;
     let budget = build_run_budget(args)?;
@@ -49,8 +62,9 @@ pub async fn run_run_command(args: &RunArgs, root: &Cli, home: &Path) -> AppResu
             }
             Err(err) => return Err(err),
         };
-    let provider = build_worker_provider(&config)?;
+    let providers = build_role_providers(&config)?;
     let run_meta = build_run_meta(args, &config, &plan_input);
+    let merge_strategy = effective_merge_strategy(args);
     let mut initial_snapshot = RunSnapshot::new(run_meta.clone());
     initial_snapshot.budget = budget.clone();
     initial_snapshot.started_at_unix = Some(now_unix());
@@ -60,6 +74,9 @@ pub async fn run_run_command(args: &RunArgs, root: &Cli, home: &Path) -> AppResu
     initial_snapshot.allow_shell = args.allow_shell;
     initial_snapshot.allow_planner_commands = args.allow_planner_commands;
     initial_snapshot.keep_worktrees = args.keep_worktrees;
+    initial_snapshot.planner_model = Some(config.planner_model.clone());
+    initial_snapshot.verifier_model = Some(config.verifier_model.clone());
+    initial_snapshot.merge_strategy = merge_strategy;
     let store = Arc::new(Mutex::new(RunStore::create(home, &initial_snapshot)?));
     let bus = shared_bus(store.clone());
     emit_run_started(&bus, &run_meta, budget.max_total_tokens)?;
@@ -68,7 +85,7 @@ pub async fn run_run_command(args: &RunArgs, root: &Cli, home: &Path) -> AppResu
         preloaded_plan,
         args,
         &plan_input,
-        provider.clone(),
+        providers.planner.clone(),
         &store,
         &bus,
         &budget,
@@ -79,6 +96,36 @@ pub async fn run_run_command(args: &RunArgs, root: &Cli, home: &Path) -> AppResu
         Ok(plan) => plan,
         Err(err) => return handle_plan_failure(err, &run_meta, &store, &bus, started_at),
     };
+    if args.plan_review {
+        match review_plan(args, &plan)? {
+            PlanReviewOutcome::Approved => {}
+            outcome => {
+                let message = match outcome {
+                    PlanReviewOutcome::NonInteractive => {
+                        "--plan-review 需要交互式终端确认；非交互场景请显式添加 --yes 确认计划。未创建 worktree、未执行任务。"
+                    }
+                    PlanReviewOutcome::Rejected => {
+                        "用户拒绝执行该计划，未创建 worktree、未执行任务。"
+                    }
+                    PlanReviewOutcome::Approved => "",
+                };
+                if outcome == PlanReviewOutcome::NonInteractive {
+                    eprintln!("{message}");
+                }
+                let _ = finalize_failed_run(
+                    &run_meta,
+                    &store,
+                    &bus,
+                    Some(&plan),
+                    RunStatus::Cancelled,
+                    "plan_rejected",
+                    message,
+                    started_at.elapsed().as_millis() as u64,
+                );
+                return Ok(EXIT_PLAN_REJECTED);
+            }
+        }
+    }
     let mut shell_input = plan_input.clone();
     if args.no_auto_verify {
         shell_input.suggested_verify_commands.clear();
@@ -96,12 +143,12 @@ pub async fn run_run_command(args: &RunArgs, root: &Cli, home: &Path) -> AppResu
         },
         verifier_max_tokens: budget.verifier_max_tokens,
     };
-    let verifier = build_run_verifier(args, &config, home, provider.clone());
+    let verifier = build_run_verifier(args, &config, home, providers.verifier.clone());
     execute_run_and_finalize(
         args,
         home,
         &config,
-        provider,
+        providers.worker,
         tools,
         verifier,
         verify_settings,
@@ -128,12 +175,91 @@ fn build_run_verifier(
         let llm = LlmVerifier::new(
             provider,
             config.provider.label(),
-            config.model.clone(),
+            config.verifier_model.clone(),
             home.to_path_buf(),
         );
         composite = composite.with_llm(Arc::new(llm));
     }
     Arc::new(composite)
+}
+
+/// 按角色模型名创建 Provider（Planner / Worker / Verifier 各自独立模型）
+pub(crate) fn build_role_providers(config: &AppConfig) -> AppResult<RoleProviders> {
+    let api_key = config
+        .api_key
+        .clone()
+        .filter(|key| !key.trim().is_empty())
+        .ok_or_else(|| AppError::msg(missing_api_key_message(config.provider)))?;
+    let client = build_http_client().map_err(AppError::msg)?;
+    let make = |model: &str| {
+        create_provider(
+            client.clone(),
+            config.provider,
+            &config.base_url,
+            &api_key,
+            model,
+        )
+    };
+    Ok(RoleProviders {
+        planner: make(&config.planner_model),
+        worker: make(&config.model),
+        verifier: make(&config.verifier_model),
+    })
+}
+
+/// 计划确认结果
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanReviewOutcome {
+    Approved,
+    Rejected,
+    NonInteractive,
+}
+
+/// 运行前展示规划结果并请求确认；非交互场景拒绝执行（需显式 `--yes`）
+fn review_plan(args: &RunArgs, plan: &Plan) -> AppResult<PlanReviewOutcome> {
+    let interactive =
+        std::io::stdin().is_terminal() && std::io::stdout().is_terminal() && !args.json;
+    if args.yes {
+        let mut err = std::io::stderr().lock();
+        let _ = writeln!(err, "{}", crate::plan_command::format_plan_human(plan));
+        let _ = writeln!(err, "已通过 --yes 自动确认计划。");
+        return Ok(PlanReviewOutcome::Approved);
+    }
+    let mut input = std::io::stdin().lock();
+    let mut err = std::io::stderr().lock();
+    prompt_plan_review(plan, interactive, &mut input, &mut err)
+}
+
+/// 可测试的计划确认交互：展示计划并读取 y/n
+pub fn prompt_plan_review(
+    plan: &Plan,
+    interactive: bool,
+    input: &mut dyn std::io::BufRead,
+    output: &mut dyn std::io::Write,
+) -> AppResult<PlanReviewOutcome> {
+    if !interactive {
+        return Ok(PlanReviewOutcome::NonInteractive);
+    }
+    write!(output, "{}", crate::plan_command::format_plan_human(plan))
+        .map_err(|err| AppError::msg(format!("输出计划失败：{err}")))?;
+    write!(output, "\n确认按此计划执行？[y/N]：")
+        .map_err(|err| AppError::msg(format!("输出确认提示失败：{err}")))?;
+    output
+        .flush()
+        .map_err(|err| AppError::msg(format!("刷新确认提示失败：{err}")))?;
+    let mut line = String::new();
+    let read = input
+        .read_line(&mut line)
+        .map_err(|err| AppError::msg(format!("读取计划确认输入失败：{err}")))?;
+    if read == 0 {
+        return Ok(PlanReviewOutcome::Rejected);
+    }
+    let answer = line.trim().to_ascii_lowercase();
+    if matches!(answer.as_str(), "y" | "yes" | "是") {
+        Ok(PlanReviewOutcome::Approved)
+    } else {
+        Ok(PlanReviewOutcome::Rejected)
+    }
 }
 
 type RunSettings = (AppConfig, VerifyCommandPolicy, std::path::PathBuf);
@@ -147,24 +273,6 @@ fn load_run_settings(args: &RunArgs, root: &Cli, home: &Path) -> AppResult<RunSe
     let env_reader = |key: &str| env_map.get(key).cloned();
     let config = resolve_config(&merged, &env_reader, &file_config, &current_dir, home)?;
     Ok((config, build_run_policy(args), current_dir))
-}
-
-pub(crate) fn build_worker_provider(
-    config: &AppConfig,
-) -> AppResult<Arc<dyn crate::provider::Provider>> {
-    let api_key = config
-        .api_key
-        .clone()
-        .filter(|key| !key.trim().is_empty())
-        .ok_or_else(|| AppError::msg(missing_api_key_message(config.provider)))?;
-    let client = build_http_client().map_err(AppError::msg)?;
-    Ok(create_provider(
-        client,
-        config.provider,
-        &config.base_url,
-        &api_key,
-        &config.model,
-    ))
 }
 
 fn emit_run_started(
@@ -265,7 +373,13 @@ async fn execute_run_and_finalize(
         args.keep_worktrees,
     )
     .with_verifier(verifier)
-    .with_verify_settings(verify_settings);
+    .with_verify_settings(verify_settings)
+    .with_integration(effective_merge_strategy(args), home.to_path_buf())
+    .with_role_models(ModelRoles {
+        worker: config.model.clone(),
+        planner: config.planner_model.clone(),
+        verifier: config.verifier_model.clone(),
+    });
     if let Some(registry) = &task_cancels {
         scheduler = scheduler.with_task_cancel_registry(registry.clone());
     }
@@ -308,7 +422,7 @@ async fn execute_run_and_finalize(
             if !use_tui {
                 print_run_output(&summary, args.json)?;
             }
-            Ok(exit_code_for_status(summary.status))
+            Ok(exit_code_for_summary(&summary))
         }
         Err(err) => {
             let duration_ms = started_at.elapsed().as_millis() as u64;
@@ -337,6 +451,10 @@ pub(crate) fn effective_agents(args: &RunArgs) -> u32 {
 
 pub(crate) fn effective_max_attempts(args: &RunArgs) -> u32 {
     args.max_attempts.unwrap_or(DEFAULT_MAX_ATTEMPTS)
+}
+
+pub(crate) fn effective_merge_strategy(args: &RunArgs) -> MergeStrategy {
+    args.merge_strategy.unwrap_or(MergeStrategy::None)
 }
 
 fn validate_run_cli(args: &RunArgs) -> AppResult<()> {
@@ -393,6 +511,14 @@ fn merge_run_cli(root: &Cli, args: &RunArgs) -> Cli {
     let mut merged = root.clone();
     merged.provider = args.provider.or(root.provider);
     merged.model = args.model.clone().or_else(|| root.model.clone());
+    merged.planner_model = args
+        .planner_model
+        .clone()
+        .or_else(|| root.planner_model.clone());
+    merged.verifier_model = args
+        .verifier_model
+        .clone()
+        .or_else(|| root.verifier_model.clone());
     merged.base_url = args.base_url.clone().or_else(|| root.base_url.clone());
     merged.api_key = args.api_key.clone().or_else(|| root.api_key.clone());
     merged.cwd = args.cwd.clone().or_else(|| root.cwd.clone());
@@ -611,6 +737,24 @@ pub(crate) fn finalize_failed_run(
                 .as_ref()
                 .map(|item| item.keep_worktrees)
                 .unwrap_or(false),
+            planner_model: previous
+                .as_ref()
+                .and_then(|item| item.planner_model.clone()),
+            verifier_model: previous
+                .as_ref()
+                .and_then(|item| item.verifier_model.clone()),
+            merge_strategy: previous
+                .as_ref()
+                .map(|item| item.merge_strategy)
+                .unwrap_or_default(),
+            planner_tokens: previous
+                .as_ref()
+                .map(|item| item.planner_tokens)
+                .unwrap_or(0),
+            verifier_tokens: previous
+                .as_ref()
+                .map(|item| item.verifier_tokens)
+                .unwrap_or(0),
         };
         guard.save_run(&run_snapshot)?;
     }
@@ -639,11 +783,18 @@ pub(crate) fn format_run_output(summary: &RunSummary) -> String {
     ));
     output.push_str(&format!("目标：{}\n", summary.goal));
     output.push_str(&format!(
-        "任务数量：{}，耗时：{} ms，模型调用：{} 轮，用量：{} tokens\n",
+        "模型角色：Planner={}，Worker={}，Verifier={}\n",
+        summary.models.planner, summary.models.worker, summary.models.verifier
+    ));
+    output.push_str(&format!(
+        "任务数量：{}，耗时：{} ms，模型调用：{} 轮，用量：{} tokens（Planner {} / Worker {} / Verifier {}）\n",
         summary.tasks.len(),
         summary.duration_ms,
         summary.total_turns,
-        summary.total_tokens
+        summary.total_tokens,
+        summary.role_usage.planner_tokens,
+        summary.role_usage.worker_tokens,
+        summary.role_usage.verifier_tokens
     ));
     output.push_str("\n任务结果：\n");
     for task in &summary.tasks {
@@ -682,7 +833,30 @@ pub(crate) fn format_run_output(summary: &RunSummary) -> String {
     if let Some(path) = &summary.patches_dir {
         output.push_str(&format!("- 补丁目录：{path}\n"));
     }
-    output.push_str("\n说明：M1.3 支持多 Worker 并发（--agents N）与独立 Verifier（命令 / 只读 LLM / Composite），校验失败会在同一 worktree/分支/会话内携带反馈自动返工；不自动合并到用户分支。\n");
+    if let Some(merge) = &summary.merge {
+        output.push_str(&format!(
+            "- 集成合并：{}（合并 {} 个任务，跳过 {} 个，冲突 {} 个）\n",
+            merge.integration_branch,
+            merge.merged_tasks.len(),
+            merge.skipped_tasks.len(),
+            merge.conflicts.len()
+        ));
+        for conflict in &merge.conflicts {
+            output.push_str(&format!(
+                "    冲突任务 {}（分支 {}）：{}\n",
+                conflict.task_id,
+                conflict.branch,
+                conflict.files.join("、")
+            ));
+        }
+        for error in &merge.errors {
+            output.push_str(&format!("    合并错误：{error}\n"));
+        }
+        if let Some(path) = &merge.integration_diff_path {
+            output.push_str(&format!("- 集成分支补丁：{path}\n"));
+        }
+    }
+    output.push_str("\n说明：M1.5 支持角色模型分离、独立 Verifier、集成合并（--merge-strategy integration 仅写 qihive/* 分支，不修改 main、不 push）与 qihive diff / --plan-review；默认仍不自动合并到用户分支。\n");
     output
 }
 
@@ -704,8 +878,71 @@ pub(crate) fn exit_code_for_status(status: RunStatus) -> i32 {
     }
 }
 
+/// 综合 Run 状态与集成合并冲突计算退出码（冲突优先返回 5）
+pub(crate) fn exit_code_for_summary(summary: &RunSummary) -> i32 {
+    if summary
+        .merge
+        .as_ref()
+        .is_some_and(|merge| merge.has_conflicts())
+    {
+        return EXIT_MERGE_CONFLICT;
+    }
+    exit_code_for_status(summary.status)
+}
+
 fn lock_store(store: &SharedRunStore) -> MutexGuard<'_, RunStore> {
     store
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cluster::{PlanMetadata, Task};
+
+    fn sample_plan() -> Plan {
+        let mut task = Task::new("t1", "实现功能", "实现示例功能");
+        task.acceptance_criteria = vec!["测试通过".into()];
+        Plan {
+            goal: "实现示例功能".into(),
+            tasks: vec![task],
+            notes: String::new(),
+            metadata: PlanMetadata::default(),
+        }
+    }
+
+    #[test]
+    fn test_prompt_plan_review_interactive_yes_no_and_eof() {
+        let plan = sample_plan();
+        let mut output = Vec::new();
+        let mut input = std::io::Cursor::new(b"y\n".to_vec());
+        let outcome = prompt_plan_review(&plan, true, &mut input, &mut output).unwrap();
+        assert_eq!(outcome, PlanReviewOutcome::Approved);
+        let text = String::from_utf8(output).unwrap();
+        assert!(text.contains("确认按此计划执行？[y/N]"));
+        assert!(text.contains("实现功能"));
+
+        for answer in [b"n\n".to_vec(), b"\n".to_vec(), Vec::new()] {
+            let mut output = Vec::new();
+            let mut input = std::io::Cursor::new(answer);
+            let outcome = prompt_plan_review(&plan, true, &mut input, &mut output).unwrap();
+            assert_eq!(outcome, PlanReviewOutcome::Rejected);
+        }
+
+        let mut output = Vec::new();
+        let mut input = std::io::Cursor::new(b"YES\n".to_vec());
+        let outcome = prompt_plan_review(&plan, true, &mut input, &mut output).unwrap();
+        assert_eq!(outcome, PlanReviewOutcome::Approved);
+    }
+
+    #[test]
+    fn test_prompt_plan_review_non_interactive_returns_non_interactive() {
+        let plan = sample_plan();
+        let mut output = Vec::new();
+        let mut input = std::io::Cursor::new(b"y\n".to_vec());
+        let outcome = prompt_plan_review(&plan, false, &mut input, &mut output).unwrap();
+        assert_eq!(outcome, PlanReviewOutcome::NonInteractive);
+        assert!(output.is_empty());
+    }
 }

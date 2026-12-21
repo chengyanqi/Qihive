@@ -10,7 +10,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
 
-use super::model::TaskId;
+use super::model::{RoleUsage, TaskId};
 
 /// 70% 软告警阈值
 pub const WARN_SOFT_RATIO: f32 = 0.7;
@@ -393,6 +393,28 @@ impl BudgetLedger {
         self.lock().verifier_tokens
     }
 
+    /// Worker 已消耗 token（Run 总量扣除 Planner 与 Verifier）
+    pub fn worker_used(&self) -> u64 {
+        let inner = self.lock();
+        inner
+            .run_tokens
+            .saturating_sub(inner.planner_tokens)
+            .saturating_sub(inner.verifier_tokens)
+    }
+
+    /// 按角色统计的 token 用量快照
+    pub fn role_usage(&self) -> RoleUsage {
+        let inner = self.lock();
+        RoleUsage {
+            planner_tokens: inner.planner_tokens,
+            worker_tokens: inner
+                .run_tokens
+                .saturating_sub(inner.planner_tokens)
+                .saturating_sub(inner.verifier_tokens),
+            verifier_tokens: inner.verifier_tokens,
+        }
+    }
+
     /// 某任务已消耗 token
     pub fn task_used(&self, task_id: &str) -> u64 {
         self.lock().task_tokens.get(task_id).copied().unwrap_or(0)
@@ -575,6 +597,16 @@ mod tests {
         assert_eq!(verifier.task_id.as_deref(), Some("t2"));
         assert_eq!(ledger.verifier_used(), 30);
         assert_eq!(ledger.task_used("t2"), 30);
+
+        // 按角色统计：Worker = Run 总量 - Planner - Verifier
+        let worker = ledger.record_usage(&BudgetScope::Worker("t1".into()), 40, 10);
+        assert_eq!(worker.run_used, 230);
+        let usage = ledger.role_usage();
+        assert_eq!(usage.planner_tokens, 150);
+        assert_eq!(usage.worker_tokens, 50);
+        assert_eq!(usage.verifier_tokens, 30);
+        assert_eq!(usage.total(), 230);
+        assert_eq!(ledger.worker_used(), 50);
     }
 
     #[test]

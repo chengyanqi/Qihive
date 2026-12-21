@@ -32,6 +32,10 @@ pub const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 4096;
 pub struct FileConfig {
     pub provider: Option<ProviderKind>,
     pub model: Option<String>,
+    /// Planner 角色模型（M1.5，未指定时回退到 model）
+    pub planner_model: Option<String>,
+    /// Verifier 角色模型（M1.5，未指定时回退到 model）
+    pub verifier_model: Option<String>,
     pub base_url: Option<String>,
     pub api_key: Option<String>,
     pub yolo: Option<bool>,
@@ -45,7 +49,12 @@ pub struct FileConfig {
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     pub provider: ProviderKind,
+    /// Worker 角色模型（`--model`）
     pub model: String,
+    /// Planner 角色模型（未单独指定时等于 `model`）
+    pub planner_model: String,
+    /// Verifier 角色模型（未单独指定时等于 `model`）
+    pub verifier_model: String,
     pub base_url: String,
     pub api_key: Option<String>,
     pub cwd: PathBuf,
@@ -111,6 +120,18 @@ pub fn resolve_config(
         file.model.clone(),
     ])
     .unwrap_or_else(|| provider.default_model().to_string());
+    let planner_model = first_non_empty([
+        cli.planner_model.clone(),
+        env_non_empty(env, "QIHIVE_PLANNER_MODEL"),
+        file.planner_model.clone(),
+    ])
+    .unwrap_or_else(|| model.clone());
+    let verifier_model = first_non_empty([
+        cli.verifier_model.clone(),
+        env_non_empty(env, "QIHIVE_VERIFIER_MODEL"),
+        file.verifier_model.clone(),
+    ])
+    .unwrap_or_else(|| model.clone());
     let base_url = first_non_empty([
         cli.base_url.clone(),
         env_non_empty(env, "QIHIVE_BASE_URL"),
@@ -158,6 +179,8 @@ pub fn resolve_config(
     Ok(AppConfig {
         provider,
         model,
+        planner_model,
+        verifier_model,
         base_url: base_url.trim().trim_end_matches('/').to_string(),
         api_key,
         cwd,
@@ -368,6 +391,8 @@ mod tests {
         let file = FileConfig {
             provider: Some(ProviderKind::OpenAi),
             model: Some("file-model".into()),
+            planner_model: None,
+            verifier_model: None,
             base_url: Some("http://file.local/v1".into()),
             api_key: Some("file-key".into()),
             yolo: Some(false),
@@ -402,6 +427,8 @@ mod tests {
         let file = FileConfig {
             provider: Some(ProviderKind::OpenAi),
             model: Some("file-model".into()),
+            planner_model: None,
+            verifier_model: None,
             base_url: Some("http://file.local/v1".into()),
             api_key: Some("file-key".into()),
             yolo: Some(false),
@@ -429,6 +456,8 @@ mod tests {
         let file = FileConfig {
             provider: Some(ProviderKind::Anthropic),
             model: Some("file-model".into()),
+            planner_model: None,
+            verifier_model: None,
             base_url: None,
             api_key: Some("file-key".into()),
             yolo: Some(true),
@@ -472,6 +501,44 @@ mod tests {
     }
 
     #[test]
+    fn test_resolve_config_role_models_priority_and_fallback() {
+        let cwd = std::env::temp_dir();
+        // 未指定时回退到 --model
+        let cli = parse_cli(&["--model", "shared-model"]);
+        let config = resolve_config(&cli, &no_env, &FileConfig::default(), &cwd, &cwd).unwrap();
+        assert_eq!(config.model, "shared-model");
+        assert_eq!(config.planner_model, "shared-model");
+        assert_eq!(config.verifier_model, "shared-model");
+
+        // 文件 < 环境变量 < 命令行
+        let file = FileConfig {
+            planner_model: Some("file-planner".into()),
+            verifier_model: Some("file-verifier".into()),
+            ..FileConfig::default()
+        };
+        let env = env_from(&[
+            ("QIHIVE_PLANNER_MODEL", "env-planner"),
+            ("QIHIVE_VERIFIER_MODEL", "env-verifier"),
+        ]);
+        let cli = parse_cli(&["--model", "shared-model"]);
+        let config = resolve_config(&cli, &env, &file, &cwd, &cwd).unwrap();
+        assert_eq!(config.planner_model, "env-planner");
+        assert_eq!(config.verifier_model, "env-verifier");
+
+        let cli = parse_cli(&[
+            "--model",
+            "shared-model",
+            "--planner-model",
+            "cli-planner",
+            "--verifier-model",
+            "cli-verifier",
+        ]);
+        let config = resolve_config(&cli, &env, &file, &cwd, &cwd).unwrap();
+        assert_eq!(config.planner_model, "cli-planner");
+        assert_eq!(config.verifier_model, "cli-verifier");
+    }
+
+    #[test]
     fn test_resolve_config_rejects_invalid_env_provider_and_limits() {
         let cli = parse_cli(&[]);
         let env = env_from(&[("QIHIVE_PROVIDER", "gemini")]);
@@ -498,6 +565,16 @@ mod tests {
         assert_eq!(file.model.as_deref(), Some("claude-x"));
         assert_eq!(file.yolo, Some(true));
         assert_eq!(file.max_turns, Some(3));
+
+        let role_path = dir.path().join("role.toml");
+        std::fs::write(
+            &role_path,
+            "model = \"shared\"\nplanner_model = \"planner-x\"\nverifier_model = \"verifier-x\"\n",
+        )
+        .unwrap();
+        let role_file = load_file_config(&role_path).expect("角色模型配置应可解析");
+        assert_eq!(role_file.planner_model.as_deref(), Some("planner-x"));
+        assert_eq!(role_file.verifier_model.as_deref(), Some("verifier-x"));
 
         let bad = dir.path().join("bad.toml");
         std::fs::write(&bad, "unknown_field = 1\n").unwrap();

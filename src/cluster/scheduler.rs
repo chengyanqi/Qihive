@@ -19,10 +19,11 @@ use super::aggregate::{build_run_summary, render_report_markdown};
 use super::budget::{BudgetLedger, PAUSE_DISPATCH_RATIO};
 use super::dag::{scopes_overlap, Dag, DagError};
 use super::event::ClusterEventBus;
+use super::integration::integrate_run;
 use super::model::{
-    AttemptCommit, ClusterEvent, Plan, RunMeta, RunSnapshot, RunStatus, RunSummary, Task,
-    TaskFailure, TaskId, TaskSnapshot, TaskStatus, Verdict, VerificationResult, WorkerRole,
-    WorkerSpec,
+    AttemptCommit, ClusterEvent, MergeReport, MergeStrategy, ModelRoles, Plan, RunMeta,
+    RunSnapshot, RunStatus, RunSummary, Task, TaskFailure, TaskId, TaskSnapshot, TaskStatus,
+    Verdict, VerificationResult, WorkerRole, WorkerSpec,
 };
 use super::store::{RunStore, SharedRunStore};
 use super::verifier::{
@@ -396,6 +397,12 @@ pub struct DagScheduler {
     verify_settings: VerifySettings,
     initial_elapsed_secs: u64,
     task_cancels: Option<TaskCancelRegistry>,
+    /// 合并策略（M1.5，默认 none）
+    merge_strategy: MergeStrategy,
+    /// 执行集成合并时使用的 QIHIVE_HOME（worktree 与 runs 根目录）
+    integration_home: Option<PathBuf>,
+    /// 各角色模型名（写入 summary 与报告）
+    role_models: Option<ModelRoles>,
 }
 
 impl DagScheduler {
@@ -419,7 +426,23 @@ impl DagScheduler {
             verify_settings: VerifySettings::default(),
             initial_elapsed_secs: 0,
             task_cancels: None,
+            merge_strategy: MergeStrategy::None,
+            integration_home: None,
+            role_models: None,
         }
+    }
+
+    /// 设置合并策略与 QIHIVE_HOME（仅 `integration` 策略会创建 `qihive/integration/<run-id>`）
+    pub fn with_integration(mut self, strategy: MergeStrategy, home: PathBuf) -> Self {
+        self.merge_strategy = strategy;
+        self.integration_home = Some(home);
+        self
+    }
+
+    /// 设置各角色模型名（写入 RunSummary 与报告）
+    pub fn with_role_models(mut self, models: ModelRoles) -> Self {
+        self.role_models = Some(models);
+        self
     }
 
     /// 注入独立 Verifier（Command / LLM / Composite）
@@ -2204,6 +2227,61 @@ impl DagScheduler {
             Some(patches_dir),
         );
         summary.total_tokens = total_tokens;
+        summary.role_usage = self.ledger.role_usage();
+        summary.models = self
+            .role_models
+            .clone()
+            .unwrap_or_else(|| ModelRoles::shared(run.model.clone()));
+        // M1.5：按需把成功任务分支合并到 qihive/integration/<run-id>（绝不修改 main 或用户分支）
+        if self.merge_strategy == MergeStrategy::Integration {
+            let merge_report = match &self.integration_home {
+                Some(home) => match integrate_run(home, &run, &plan, &ordered_snapshots) {
+                    Ok(report) => report,
+                    Err(err) => {
+                        let message = format!("集成合并失败：{err}");
+                        self.emit_error("integration", "integration_failed", &message, false)?;
+                        let branch = super::integration::integration_branch_name(&run.run_id);
+                        MergeReport {
+                            strategy: MergeStrategy::Integration,
+                            integration_branch: branch.clone(),
+                            base_commit: run.base_commit.clone(),
+                            merged_tasks: Vec::new(),
+                            skipped_tasks: Vec::new(),
+                            conflicts: Vec::new(),
+                            errors: vec![message],
+                            integration_diff_path: None,
+                            diff_stat: String::new(),
+                        }
+                    }
+                },
+                None => MergeReport {
+                    strategy: MergeStrategy::Integration,
+                    integration_branch: super::integration::integration_branch_name(&run.run_id),
+                    base_commit: run.base_commit.clone(),
+                    merged_tasks: Vec::new(),
+                    skipped_tasks: Vec::new(),
+                    conflicts: Vec::new(),
+                    errors: vec!["未配置 QIHIVE_HOME，无法执行集成合并".to_string()],
+                    integration_diff_path: None,
+                    diff_stat: String::new(),
+                },
+            };
+            summary.integration_branch = Some(merge_report.integration_branch.clone());
+            if merge_report.has_conflicts() {
+                let message = format!(
+                    "集成合并存在 {} 个任务冲突（退出码 5）：{}",
+                    merge_report.conflicts.len(),
+                    merge_report
+                        .conflicts
+                        .iter()
+                        .map(|conflict| conflict.task_id.as_str())
+                        .collect::<Vec<_>>()
+                        .join("、")
+                );
+                self.emit_error("integration", "integration_conflict", &message, false)?;
+            }
+            summary.merge = Some(merge_report);
+        }
         let report = render_report_markdown(&run, &plan, &summary, &ordered_snapshots);
         {
             let guard = lock_store(&self.store);
@@ -2246,6 +2324,25 @@ impl DagScheduler {
                     .as_ref()
                     .map(|item| item.keep_worktrees)
                     .unwrap_or(self.keep_worktrees),
+                planner_model: previous
+                    .as_ref()
+                    .and_then(|item| item.planner_model.clone())
+                    .or_else(|| {
+                        self.role_models
+                            .as_ref()
+                            .map(|models| models.planner.clone())
+                    }),
+                verifier_model: previous
+                    .as_ref()
+                    .and_then(|item| item.verifier_model.clone())
+                    .or_else(|| {
+                        self.role_models
+                            .as_ref()
+                            .map(|models| models.verifier.clone())
+                    }),
+                merge_strategy: self.merge_strategy,
+                planner_tokens: self.ledger.planner_used(),
+                verifier_tokens: self.ledger.verifier_used(),
             };
             guard.save_run(&run_snapshot)?;
         }

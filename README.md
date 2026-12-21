@@ -4,7 +4,7 @@
 
 **Qihive** 是继 Qimoor 之后的新项目：`Qi` 前缀沿用 Qimoor，`hive` = 蜂巢，寓意**个体轻量、分工协作、高并发集群**。
 
-当前版本完成 **M0：Rust CLI/TUI 单 Agent 内核骨架**、**M1.0：Planner + DAG 规划骨架**（`qihive plan`）、**M1.1：git worktree 隔离 + RunStore 持久化 + 单 Worker 执行闭环**、**M1.2：多 Worker 并发调度、预算账本、失败重试矩阵与集群 Shell 权限收紧**、**M1.3：独立 Verifier（Command / LLM / Composite）与自动返工闭环**，以及 **M1.4：持久化恢复、完整 CLI 入口（`resume`/`runs`/`attach`/`clean`）与集群 TUI 多面板**。单个编码 Agent 可以在终端中流式对话，安全地读写文件、搜索代码、执行命令并持久化会话；集群模式能按 DAG 依赖并发执行任务，在独立 git worktree 中完成快照提交并产出分支/补丁/报告，通过静态检查、校验命令与独立只读 LLM 审查验证产出；校验失败时在同一 worktree/分支/会话中携带反馈自动返工；崩溃/取消/预算耗尽后可通过 `qihive resume` 对账 worktree、保留已完成任务、提交 WIP 并按持久化预算继续；TTY 下 `qihive run`/`resume` 默认启动多面板 TUI（预算状态、任务 DAG、实时输出、校验与 Diff、事件日志），完整设计见 [docs/m1-design.md](docs/m1-design.md)。
+当前版本完成 **M0：Rust CLI/TUI 单 Agent 内核骨架**、**M1.0：Planner + DAG 规划骨架**（`qihive plan`）、**M1.1：git worktree 隔离 + RunStore 持久化 + 单 Worker 执行闭环**、**M1.2：多 Worker 并发调度、预算账本、失败重试矩阵与集群 Shell 权限收紧**、**M1.3：独立 Verifier（Command / LLM / Composite）与自动返工闭环**、**M1.4：持久化恢复、完整 CLI 入口（`resume`/`runs`/`attach`/`clean`）与集群 TUI 多面板**，以及 **M1.5：角色模型分离（`--planner-model` / `--verifier-model`）、集成分支合并（`--merge-strategy integration`）、`qihive diff` 与 `--plan-review` 计划确认**。单个编码 Agent 可以在终端中流式对话，安全地读写文件、搜索代码、执行命令并持久化会话；集群模式能按 DAG 依赖并发执行任务，在独立 git worktree 中完成快照提交并产出分支/补丁/报告，通过静态检查、校验命令与独立只读 LLM 审查验证产出；校验失败时在同一 worktree/分支/会话中携带反馈自动返工；崩溃/取消/预算耗尽后可通过 `qihive resume` 对账 worktree、保留已完成任务、提交 WIP 并按持久化预算继续；可选把成功任务分支按拓扑顺序合并到 `qihive/integration/<run-id>`（绝不修改 main、不 push），并可用 `qihive diff` 查看/导出改动；TTY 下 `qihive run`/`resume` 默认启动多面板 TUI（预算状态、任务 DAG、实时输出、校验与 Diff、事件日志），完整设计见 [docs/m1-design.md](docs/m1-design.md)。
 
 ---
 
@@ -26,7 +26,8 @@
 - **M1.2 并发调度与安全收紧**：`qihive run` 支持 `--agents N`（默认 3，1～16）多 Worker 并发执行就绪任务，依赖任务等待上游 `Completed`，无依赖但 `write_scope` 重叠的任务串行化并发出警告；预算账本统一记录 Run / 单任务 / Planner / Verifier token（单任务预算跨尝试共享），70%/90% 发出 `BudgetWarning`、90% 暂停派发新任务、100% 协作取消 Run；支持 Run 墙钟（`--max-wall-secs`）与单任务单次尝试墙钟（`--max-task-secs`）超时；失败重试矩阵（Worker 错误/最大轮数/token 预算/任务超时在同一 worktree、分支与会话内重试，尝试耗尽后失败并跳过下游；401/403 鉴权失败为致命错误立即终止 Run；依赖合并冲突不重试）；集群 `run_shell` 默认按白名单校验命令（内置只读前缀、探测命令、计划与 `--verify-command`），`--allow-shell` 可放开白名单但仍拒绝 shell 控制符、危险程序与危险 git 组合，放行/拒绝均写入 `ShellAudit` 审计事件，子进程环境剔除 `QIHIVE_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GITHUB_TOKEN` / `GH_TOKEN`。
 - **M1.3 独立 Verifier 与返工闭环**：`qihive run` 支持 `--verify <auto|commands|llm|none>`（默认 `auto`）；静态检查（diff 非空、`git diff --check`、冲突标记扫描）始终执行；`CommandVerifier` 顺序执行计划 `verify_commands`、`--verify-command` 与自动探测命令（`--no-auto-verify` 可关闭）并复用 Shell 进程捕获与 120s 单命令超时；`LlmVerifier` 使用独立会话与只读工具（`read_file`/`list_dir`/`grep`）+ `submit_verification` 提交结论，不共享 Worker 会话、不能写文件或执行 Shell；`auto` 先命令后 LLM 审查，命令失败直接带输出反馈返工；`Verdict` 区分 `Passed`/`Failed`/`Error`，无有效校验能力时标记 `degraded=true`，`--verify none` 标记 `unverified=true`；校验失败在同一 worktree/分支/会话中携带 feedback 与问题自动返工（遵守 `max_attempts` 与预算账本），基础设施错误先重试校验一次后以 `verification_error` 失败；校验结果完整写入 `tasks/<id>/verifications/attempt-N.json`、`summary.json` 与 `report.md`，Verifier 用量计入 Run/任务预算作用域。
 - **M1.4 持久化恢复、完整 CLI 与集群 TUI**：`RunSnapshot` 持久化预算/校验与 Shell 选项/首次启动时间；`--resume` 通过 RunStore 独占文件锁与尾部修复读取历史状态，`WorktreeManager::reconcile` 对账分支/worktree，缺失 worktree 可从保留分支重建；恢复规则覆盖 Completed 不重跑、Running/Cancelled 提交 WIP 快照后返工、Verifying 复用已有完整校验结果或重跑校验（不消耗尝试次数）、Reworking 沿用上次 verification feedback；预算从 `run.json`、任务快照与持久化 `BudgetUpdated`/Agent Usage 事件重建不清零，70%/90% 告警标记恢复后不重复，90% 软限制跨 resume 保持暂停（除非 `--extend-budget` 显式追加），墙钟从首次启动时间跨恢复累计；新增 `qihive resume <RUN_ID>`（等价 `qihive run --resume <RUN_ID>`）、`qihive runs [--json]`、`qihive attach <RUN_ID> [--json]`（只读观察/TUI 回放）、`qihive clean <RUN_ID> | --all`（清理残留 worktree，保留分支与补丁）；新增 `src/tui/cluster.rs` 集群多面板 TUI（顶部预算/墙钟/活跃状态栏、任务 DAG 列表、实时输出、校验/补丁/历史视图、事件日志、退出确认弹窗、`c` 单任务取消与 `C` 取消整个 Run）；mock 网关保持 OpenAI/Anthropic 双协议与按任务演示文件。
-- **测试齐全**：191 个测试覆盖 SSE 拆包、双协议 HTTP 流式解析与重试、Agent 工具循环、权限与取消、工具安全、配置优先级、TUI 渲染、DAG/Planner 校验与回退、`qihive plan`、真实 git worktree、RunStore/文件锁、单/多 Worker 调度闭环、预算账本与告警/取消、墙钟超时、失败重试与鉴权终止、Shell 白名单与审计、静态/命令/LLM/Composite Verifier、解析重试与降级、同 worktree 返工闭环与预算耗尽、持久化恢复/预算不重置/90% 软限制跨 resume、`runs`/`attach`/`clean`、集群 TUI 多面板渲染与交互、`qihive run` CLI 等。
+- **M1.5 角色模型分离、集成分支与计划确认**：新增 `--planner-model` / `--verifier-model`（同时支持 `~/.qihive/config.toml` 的 `planner_model`/`verifier_model` 与环境变量 `QIHIVE_PLANNER_MODEL`/`QIHIVE_VERIFIER_MODEL`，未指定时回退到 `--model`），Planner / Worker / Verifier 各自使用独立模型；预算账本按角色统计用量（Planner / Worker / Verifier），`summary.json`、`report.md` 与 CLI 摘要均记录角色模型与用量，Planner/Verifier/Worker 错误提示标明角色与模型；新增 `--merge-strategy integration`，在临时 worktree 内把成功任务分支按拓扑顺序合并到 `qihive/integration/<run-id>`（仅写 `qihive/*` 分支，绝不修改 main/用户分支、不 push），冲突时中止当前合并、保留冲突文件与 git 输出摘要并写入 `summary.json`/`report.md`，继续合并其余任务并保留全部任务补丁，冲突退出码 5，默认 `none` 行为不变；新增 `qihive diff <run-id> [--task <id>] [--stat] [--output/--export <PATH>]` 查看 Run/任务改动、统计与导出补丁；新增 `--plan-review`，运行前展示计划并交互确认（y/N），拒绝或非交互未加 `--yes` 时以退出码 6 中止且不创建 worktree、不执行任务；集群 TUI 新增单任务聚焦视图（`Tab` 切换、数字键 `1`～`4` 切换实时输出/校验结果/补丁 Diff/历史尝试）、更清晰的错误展示与窄终端纵向自适应布局。
+- **测试齐全**：206 个测试覆盖 SSE 拆包、双协议 HTTP 流式解析与重试、Agent 工具循环、权限与取消、工具安全、配置优先级与角色模型解析、TUI 渲染与单任务视图/窄终端安全、DAG/Planner 校验与回退、`qihive plan`、真实 git worktree、RunStore/文件锁、单/多 Worker 调度闭环、预算账本与告警/取消、墙钟超时、失败重试与鉴权终止、Shell 白名单与审计、静态/命令/LLM/Composite Verifier、解析重试与降级、同 worktree 返工闭环与预算耗尽、持久化恢复/预算不重置/90% 软限制跨 resume、`runs`/`attach`/`clean`、角色模型与按角色用量、integration 合并成功/冲突、`qihive diff` 统计与导出、`--plan-review` 确认与退出码、`qihive run` CLI 等。
 
 ---
 
@@ -110,13 +111,15 @@ qihive/
 │       ├── budget.rs            # M1.2 BudgetLedger / RunBudget：Run/任务/Planner/Verifier 记账与 70%/90%/100% 阈值
 │       ├── shell_policy.rs      # M1.2 WorkerShellPolicy 与 GuardedShellTool：run_shell 白名单/拒绝策略与 ShellAudit 审计
 │       ├── worktree.rs          # GitWorktreeManager：worktree/分支、依赖基线合并与冲突、快照提交、diff/补丁、清理
+│       ├── integration.rs       # M1.5 集成分支合并：按拓扑顺序合并到 qihive/integration/<run-id>，记录冲突与 integration.diff
 │       ├── worker.rs            # WorkerEngine：复用 M0 SingleAgent/Session 在 worktree 内执行任务（支持会话复用与预算 hook）
 │       ├── event.rs             # ClusterEventBus（广播 + JSONL 持久化适配）、WorkerEventSink、BusPlannerObserver、WorkerBudgetHook
 │       ├── store.rs             # RunStore：run.json/plan.json/events.jsonl/tasks/verifications/planner 原始输出/文件锁
-│       └── aggregate.rs         # RunSummary 构建与 report.md 渲染
+│       └── aggregate.rs         # RunSummary 构建与 report.md 渲染（含角色模型/用量与集成合并章节）
 ├── plan_command.rs              # qihive plan 子命令输出与退出码
-├── run_command.rs               # qihive run 子命令：配置/预算/规划/调度/TUI/产物输出与失败收尾
+├── run_command.rs               # qihive run 子命令：角色 Provider/配置/预算/规划/计划确认/调度/TUI/产物输出与失败收尾
 ├── resume_command.rs            # M1.4 resume / runs / attach / clean 子命令与预算重建
+├── diff_command.rs              # M1.5 qihive diff：查看 Run/任务补丁、--stat 统计与导出补丁
 └── tests/
     ├── agent_loop.rs            # Agent 循环、权限、取消、预算、会话恢复
     ├── tools.rs                 # 工具行为、路径越界、Shell 超时、截断与环境变量清洗
@@ -129,9 +132,11 @@ qihive/
     ├── cluster_run.rs           # M1.2/M1.3 并发调度、重试矩阵、鉴权终止、墙钟、预算告警/暂停/取消、返工闭环与校验预算
     ├── cluster_verifier.rs      # M1.3 静态检查、Command/Llm/Composite Verifier、解析重试、降级与审计
     ├── cluster_resume.rs        # M1.4 恢复规则：Completed 不重跑、WIP/Verifying/Reworking 恢复、预算与 90% 软限制
+    ├── cluster_integration.rs   # M1.5 集成合并：拓扑合并、冲突记录、不修改 main/用户工作区
     ├── cluster_shell_policy.rs  # M1.2 Shell 白名单/危险命令拒绝/审计事件与工具注册替换
     ├── cli_run.rs               # qihive run CLI 端到端（本地 mock HTTP Provider + 真实 git 仓库）
-    └── cli_cluster_ops.rs       # M1.4 runs/attach/resume/clean 与文件锁 CLI 端到端
+    ├── cli_cluster_ops.rs       # M1.4 runs/attach/resume/clean 与文件锁 CLI 端到端
+    └── cli_m15.rs               # M1.5 CLI 端到端：角色模型/用量、config.toml 角色模型、integration 合并成功/冲突、diff、plan-review
 ```
 
 ---
@@ -211,6 +216,22 @@ qihive resume <RUN_ID> --print --extend-budget 200000
 qihive run --resume <RUN_ID> --print
 qihive clean <RUN_ID>
 qihive clean --all
+
+# 14. M1.5 角色模型分离（未指定时回退到 --model）
+qihive run "实现登录功能" --agents 3 --model worker-model \
+  --planner-model planner-model --verifier-model verifier-model --print
+
+# 15. M1.5 集成分支合并（仅写 qihive/integration/<run-id>，不改 main、不 push）
+qihive run "实现登录功能" --agents 2 --merge-strategy integration --print
+
+# 16. M1.5 查看 Run / 任务改动、统计与导出补丁
+qihive diff <RUN_ID>
+qihive diff <RUN_ID> --task t1 --stat
+qihive diff <RUN_ID> --task t1 --output t1.patch
+
+# 17. M1.5 运行前计划确认（交互终端 y/N；脚本可用 --yes 跳过）
+qihive run "实现登录功能" --agents 2 --plan-review
+qihive run --plan-file plan.json --plan-review --yes --print
 ```
 
 > `--print` 默认**拒绝**需要确认的 `write_file` / `edit_file` / `run_shell`，不会挂起等待输入；需要自动执行时显式加 `--yolo`。请只在可信提示词与可信工作目录下使用 `--yolo`。`qihive run` / `qihive resume` 在交互式 TTY 且未指定 `--print`/`--json` 时启动集群多面板 TUI；非 TTY 或指定 `--print`/`--json` 时输出非交互摘要/JSON。
@@ -252,8 +273,10 @@ qihive clean --all
   - `auto` 模式：先静态再命令；命令失败或错误直接返回，不再调用 LLM；命令通过后（或有命令不可用时）再执行 LLM 审查；两者任一失败即 `Failed`；既无命令也无 LLM 时仅静态检查并 `degraded=true`、给出 `degraded_reason`；`--verify none` 直接通过但标记 `unverified=true` 与 `degraded=true`；
 - **自动返工闭环**：校验 `Failed` 且 `attempt < max_attempts` 时进入 `Reworking`，发出 `ReworkScheduled { next_attempt, feedback }`，下一次尝试复用同一 worktree/分支/Worker 会话，返工提示词附带上轮结论、失败 checks、issues 与 feedback；累计 diff 对基线重新校验；尝试耗尽后任务 `Failed(verification_failed)`、下游 `Skipped`；`Verdict::Error` 不消耗返工次数，先重试校验一次，仍失败则 `Failed(verification_error)`；返工使用同一 Worker 槽位与任务预算；
 - 校验结果（含 checks/issues/feedback/commit_sha/diff_sha256/duration）完整写入 `tasks/<task-id>/verifications/attempt-N.json`，同步进入 `task.json.last_verification`、`summary.json` 与 `report.md`（任务表校验列、检查项输出、问题与返工反馈）；
-- 默认成功后清理 worktree、始终保留分支与补丁；失败/取消任务保留 worktree 供排查；`--keep-worktrees` 保留全部 worktree；**不自动合并到用户分支**，不执行 git push/reset；
-- RunStore 持久化：`runs/<run-id>/run.json`、`plan.json`、`events.jsonl`、`tasks/<task-id>/task.json`、`verifications/`、`patches/`、`report.md`、`summary.json`、`planner/attempt-N.raw.txt`（LLM 规划时），所有快照采用临时文件 + `sync_all` + rename 原子替换，Run 目录持有独占文件锁（fs2）。
+- 默认成功后清理 worktree、始终保留分支与补丁；失败/取消任务保留 worktree 供排查；`--keep-worktrees` 保留全部 worktree；**默认不自动合并到用户分支**，不执行 git push/reset；`--merge-strategy integration` 仅把成功任务分支按拓扑顺序合并到 `qihive/integration/<run-id>`（详见 M1.5 章节）；
+- 角色模型（M1.5）：`--planner-model` / `--verifier-model` 可分别指定 Planner 与 Verifier 使用的模型（支持 CLI、`~/.qihive/config.toml` 的 `planner_model`/`verifier_model` 与 `QIHIVE_PLANNER_MODEL`/`QIHIVE_VERIFIER_MODEL`，未指定时回退到 `--model`）；Worker 使用 `--model`；预算账本按 Planner / Worker / Verifier 分角色统计并写入 `summary.json.role_usage` 与 `report.md`，`summary.json.models` 记录三角色模型名；Planner/Verifier/Worker 错误提示会标明角色与模型名；
+- 计划确认（M1.5）：`--plan-review` 在规划完成、创建 worktree 之前于 stderr 展示计划并提示 `[y/N]`；仅 `y/yes/是` 继续，其他输入或 EOF 拒绝；非交互场景（stdin/stdout 非 TTY 或 `--json`）未加 `--yes` 时拒绝执行；拒绝/未确认时 Run 标记 `Cancelled`（`plan_rejected`），不创建任何 worktree、不执行任务，退出码 6；`--yes` 自动确认并继续；
+- RunStore 持久化：`runs/<run-id>/run.json`、`plan.json`、`events.jsonl`、`tasks/<task-id>/task.json`、`verifications/`、`patches/`、`report.md`、`summary.json`、`planner/attempt-N.raw.txt`（LLM 规划时）、`integration.diff`（`--merge-strategy integration` 时），所有快照采用临时文件 + `sync_all` + rename 原子替换，Run 目录持有独占文件锁（fs2）。
 
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
@@ -274,15 +297,20 @@ qihive clean --all
 | `--extend-budget <TOKENS>` | 无 | 额外追加 Run 总 token 预算（当前直接加入本次 Run 总预算，为后续 `--resume` 预留） |
 | `--allow-shell` | 关 | 允许 Worker 执行白名单之外的 Shell 命令（仍拒绝控制符、危险程序/git 命令与 `..` 路径参数） |
 | `--keep-worktrees` | 关 | 成功后也保留 worktree（分支与补丁始终保留） |
-| `--print` | 关 | 输出人类可读运行摘要（含每任务校验摘要；TUI 多面板将在 M1.4 实现） |
+| `--planner-model <MODEL>` | 回退到 `--model` | Planner 角色模型（M1.5） |
+| `--verifier-model <MODEL>` | 回退到 `--model` | Verifier 角色模型（M1.5） |
+| `--merge-strategy <none\|integration>` | `none` | `none` 不自动合并；`integration` 把成功任务分支按拓扑顺序合并到 `qihive/integration/<run-id>`（只写 `qihive/*` 分支，不修改 main/用户分支、不 push；冲突时退出码 5 并保留冲突信息与任务补丁） |
+| `--plan-review` | 关 | 运行前展示计划并交互确认（y/N）；拒绝/非交互未加 `--yes` 时不创建 worktree、不执行任务，退出码 6 |
+| `--yes` | 关 | 跳过启动前/计划确认（脚本使用；配合 `--plan-review` 自动确认） |
+| `--print` | 关 | 输出人类可读运行摘要（含每任务校验摘要、角色模型/用量与集成合并结果） |
 | `--json` | 关 | stdout 仅输出 `RunSummary` JSON |
 | `--provider / --model / --base-url / --api-key / --cwd` | 沿用配置链 | 与 M0 相同的配置优先级 |
 
-退出码：`0` 全部任务完成（含 `--verify none` 跳过校验的任务）；`1` 启动/规划/运行致命错误，或全部任务失败（含 `verification_error` 与鉴权失败）；`2` 部分任务完成（存在校验失败/执行失败或被跳过的下游）；`3` 用户取消、token 预算耗尽/90% 软限制暂停或 Run 墙钟超时（`RunStatus::BudgetExhausted`）；`4` 计划校验失败（`--plan-file` 或 `abort`）。
+退出码：`0` 全部任务完成（含 `--verify none` 跳过校验的任务）；`1` 启动/规划/运行致命错误，或全部任务失败（含 `verification_error` 与鉴权失败）；`2` 部分任务完成（存在校验失败/执行失败或被跳过的下游）；`3` 用户取消、token 预算耗尽/90% 软限制暂停或 Run 墙钟超时（`RunStatus::BudgetExhausted`）；`4` 计划校验失败（`--plan-file` 或 `abort`）；`5` 集成合并存在冲突（任务本身可能已完成，冲突详情见 `summary.json.merge` 与 `report.md`）；`6` `--plan-review` 被拒绝或非交互场景未加 `--yes` 确认。
 
 ### 持久化恢复与 `qihive resume` / `runs` / `attach` / `clean`（M1.4）
 
-- `run.json` 持久化 `budget`、`started_at_unix`、`verify_mode`、`no_auto_verify`、`verify_commands`、`allow_shell`、`allow_planner_commands`、`keep_worktrees` 与累计 token/turns，恢复时沿用持久化配置（可用 `resume` 参数显式覆盖 agents/max-attempts/verify 等）；
+- `run.json` 持久化 `budget`、`started_at_unix`、`verify_mode`、`no_auto_verify`、`verify_commands`、`allow_shell`、`allow_planner_commands`、`keep_worktrees`、`planner_model`、`verifier_model`、`merge_strategy`、`planner_tokens`、`verifier_tokens` 与累计 token/turns，恢复时沿用持久化配置（可用 `resume` 参数显式覆盖 agents/max-attempts/verify/角色模型/merge-strategy 等）；
 - `qihive resume <RUN_ID>`（或 `qihive run --resume <RUN_ID>`）：
   - 通过 `RunStore::open_existing` 获取独占文件锁（同一 Run 并发恢复被拒绝），读取 `run.json`/`plan.json`/`task.json`/`verifications/*.json`，容忍并修复 `events.jsonl` 尾部残缺，事件序号从已有最大 `seq` 继续并追加 `RunResumed { from_seq }` 与 `RunStarted`；
   - `WorktreeManager::reconcile` 对账分支/worktree（缺失 worktree 可从保留分支自动重建，发出 `worktree_reconcile_warning` 非致命警告）；
@@ -293,17 +321,46 @@ qihive clean --all
 - `qihive attach <RUN_ID> [--json]`：只读加载历史事件与任务快照；TTY 下启动只读集群 TUI 回放，非 TTY 或 `--json` 输出摘要/快照；不获取运行锁；
 - `qihive clean <RUN_ID> | --all`：打开 Run 独占锁后清理残留 worktree 与失效 worktree 元数据，更新 `task.json.worktree_removed`，**始终保留分支与补丁**。
 
-### 集群 TUI 多面板（M1.4）
+### 集群 TUI 多面板（M1.4 / M1.5）
 
 TTY 下 `qihive run` / `qihive resume`（未指定 `--print`/`--json`）启动 `src/tui/cluster.rs` 多面板界面：
 
-- **顶部状态栏**：Run ID、目标摘要、预算进度与 70%/90%/100% 颜色状态、墙钟累计、活跃 Worker/上限、Run 状态（规划中/运行中/取消中/完成/失败/预算耗尽）；
-- **左侧任务 DAG 面板**：按拓扑序展示任务状态标签、尝试次数、依赖缩进、降级标记，`↑/↓` 切换选中任务；
-- **右上实时输出**：展示选中任务当前尝试的流式文本、工具卡片（`Enter` / `Ctrl+T` 展开或折叠结果）；
-- **右下校验与 Diff**：`v` 在「校验详情 / 补丁浏览 / 历史尝试」间切换，展示 verdict、命令检查、问题/建议、返工反馈、补丁内容与尝试历史；`PgUp/PgDn` 滚动；
-- **底部事件日志与帮助栏**：滚动保留最近事件（含 ShellAudit、预算告警、返工与错误）；
+- **顶部状态栏**：Run ID、目标摘要、预算进度与 70%/90%/100% 颜色状态、墙钟累计、活跃 Worker/上限、Run 状态（规划中/运行中/取消中/完成/失败/预算耗尽）；窄终端（宽度 < 80）自动切换紧凑状态栏；
+- **左侧任务 DAG 面板**：按拓扑序展示任务状态标签、尝试次数、依赖缩进、降级/校验失败/错误标记；选中失败任务时在列表内直接显示错误码与摘要，`↑/↓` 切换选中任务；
+- **右上实时输出**：展示选中任务当前尝试的流式文本、工具卡片（`Enter` / `Ctrl+T` 展开或折叠结果）与任务错误；
+- **右下校验与 Diff**：`v` 在「校验结果 / 补丁 Diff / 历史尝试」间切换，展示 verdict、命令检查、问题/建议、返工反馈、补丁内容与尝试历史；`PgUp/PgDn` 滚动；
+- **单任务聚焦视图（M1.5）**：`Tab` 在「多面板」与「单任务视图」间切换；数字键 `1`～`4` 直接进入单任务视图并切换到「实时输出 / 校验结果 / 补丁 Diff / 历史尝试」，`v` 在四个视图间循环；单任务视图隐藏任务列表、全屏展示选中任务的输出/校验/补丁/历史，方便在窄终端查看；
+- **底部事件日志与帮助栏**：滚动保留最近事件（含 ShellAudit、预算告警、返工、集成合并结果与错误）；
 - **交互**：`c` 取消选中的运行中任务（通过调度器任务取消注册表，任务 `Cancelled` 且下游 `Skipped`），`C` 取消整个 Run，`Ctrl+Q`/`q` 在运行中弹出确认框（`y` 确认协作式取消 Run 并退出、`n`/`Esc` 继续），Run 结束后保持结果界面按 `q` 退出；
-- TUI 状态只由 `ClusterEvent` 与快照更新，提供 `TestBackend` 渲染与状态机测试，窄终端安全不 panic。
+- **窄终端安全**：宽度 < 96 时自动改为纵向堆叠（任务列表 → 实时输出 → 校验与 Diff），高度不足时隐藏事件面板；小于 20×6 时显示尺寸提示而不 panic；
+- TUI 状态只由 `ClusterEvent` 与快照更新，提供 `TestBackend` 渲染与状态机测试（含单任务视图、错误展示与窄终端场景）。
+
+### M1.5：角色模型、集成分支、`qihive diff` 与 `--plan-review`
+
+- **角色模型分离**：
+  - `--model` 为 Worker 模型；`--planner-model` / `--verifier-model` 分别覆盖 Planner 与 Verifier 模型，未指定时回退到 `--model`；
+  - 配置文件 `~/.qihive/config.toml` 支持 `planner_model` / `verifier_model`，环境变量支持 `QIHIVE_PLANNER_MODEL` / `QIHIVE_VERIFIER_MODEL`，优先级仍为 CLI > 环境变量 > 配置文件 > 回退到 `model`；
+  - `qihive run` 为三个角色分别创建 Provider（同协议/地址/密钥、不同模型），`qihive plan` 使用 Planner 模型，`resume` 沿用或覆盖持久化的角色模型；
+  - 预算账本按角色统计 token：`summary.json.role_usage = { planner_tokens, worker_tokens, verifier_tokens }`，`summary.json.models = { planner, worker, verifier }`，`report.md` 概览、CLI 摘要与 TUI 结束日志均展示角色模型与用量；Planner/Verifier/Worker 的错误信息会标明角色与模型名（如 `Planner 模型调用失败（模型 xxx）`）。
+- **集成分支合并（`--merge-strategy integration`）**：
+  - 默认 `none` 行为不变：不自动合并，仅保留任务分支与补丁；
+  - `integration` 在 Run 收尾阶段（成功任务 worktree 清理后，分支仍保留）把 `Completed` 任务分支按 DAG 拓扑顺序合并到 `qihive/integration/<run-id>`；
+  - 合并操作在 `<QIHIVE_HOME>/worktrees/<run-id>/integration-merge` 临时 worktree 内完成，结束后移除临时 worktree 并保留集成分支；**绝不修改 main 或用户当前分支，绝不 push**；
+  - 冲突处理：某个任务分支合并冲突时执行 `git merge --abort` 中止该次合并，记录冲突任务、分支、冲突文件列表与 git 输出摘要到 `summary.json.merge.conflicts` 与 `report.md`「集成合并」章节；继续尝试其余任务分支；所有任务原有分支与 `patches/<task-id>.diff` 保持不变；存在冲突时进程退出码为 `5`；
+  - 合并完成后导出集成分支相对基线的补丁到 `runs/<run-id>/integration.diff`，并记录变更统计 `merge.diff_stat`；`RunSummary.integration_branch` 与 `RunSummary.merge` 同步落盘；
+  - 恢复（`resume`）沿用持久化的 `merge_strategy`（可用 `resume --merge-strategy` 覆盖），恢复收尾时重新生成集成分支与合并报告。
+- **`qihive diff`**：
+  - `qihive diff <RUN_ID>`：默认优先展示 `integration.diff`（存在时），否则按拓扑顺序拼接所有任务补丁；每段前显示来源标题；
+  - `qihive diff <RUN_ID> --task <TASK_ID>`：仅查看指定任务补丁；任务不存在返回退出码 1；任务存在但无补丁时给出中文提示；
+  - `--stat`：按文件输出新增/删除行数（`文件 | +新增 -删除`）与合计；
+  - `--output <PATH>`（别名 `--export <PATH>`）：导出原始补丁到文件（自动创建父目录），输出 `已导出补丁：<path>`；导出内容可直接用于 `git apply`；
+  - 只读访问 Run 目录，不获取运行锁，不影响正在恢复的 Run。
+- **计划确认（`--plan-review`）**：
+  - 规划完成（或加载 `--plan-file`）后、创建任何 worktree 之前，将计划摘要（任务列表、依赖、验收标准、校验命令、警告）输出到 stderr 并提示 `确认按此计划执行？[y/N]：`；
+  - 交互终端仅 `y`/`yes`/`是` 继续；`n`、回车、EOF 或其他输入视为拒绝；
+  - 非交互场景（stdin/stdout 非 TTY 或 `--json`）未显式指定 `--yes` 时拒绝执行并提示使用 `--yes`；
+  - 拒绝/未确认时 Run 以 `RunStatus::Cancelled` 收尾（错误码 `plan_rejected`），不创建任何 worktree、不执行任何任务，进程退出码为 `6`；
+  - `--yes` 自动确认计划（仍会打印计划摘要到 stderr）。
 
 ### 使用本地 mock 网关验证完整流程
 
@@ -336,7 +393,31 @@ MOCK_GATEWAY_VERIFY_FAIL_FIRST=1 cargo run --example mock_gateway -- openai 1808
 qihive run "为 Demo 添加示例功能（返工演示）" --agents 1 --print \
   --provider openai --model mock-model \
   --base-url http://127.0.0.1:18080/v1 --api-key mock-key
+
+# M1.5 验证角色模型：mock 网关日志（stderr 或 MOCK_GATEWAY_LOG）会记录每次请求的 role 与 model
+MOCK_GATEWAY_LOG=/tmp/qihive-mock.log cargo run --example mock_gateway -- openai 18080
+qihive run "为 Demo 添加示例功能" --agents 1 --print \
+  --provider openai --model worker-model --planner-model planner-model --verifier-model verifier-model \
+  --base-url http://127.0.0.1:18080/v1 --api-key mock-key
+
+# M1.5 验证 integration 合并无冲突（在 git 仓库中运行；仅创建 qihive/integration/<run-id>）
+qihive run "为 Demo 添加示例功能" --agents 2 --merge-strategy integration --print \
+  --provider openai --model mock-model \
+  --base-url http://127.0.0.1:18080/v1 --api-key mock-key
+
+# M1.5 验证 integration 合并冲突：开启 MOCK_GATEWAY_CONFLICT=1 后所有任务写同一文件
+MOCK_GATEWAY_CONFLICT=1 cargo run --example mock_gateway -- anthropic 18080
+qihive run "为 Demo 添加示例功能（冲突演示）" --agents 1 --merge-strategy integration --print \
+  --provider anthropic --model mock-model \
+  --base-url http://127.0.0.1:18080/v1 --api-key mock-key
+# 预期：退出码 5，summary.json.merge.conflicts 含冲突任务与 conflict 文件，report.md 有「集成合并」冲突详情
+
+# M1.5 查看 / 导出补丁
+qihive diff <RUN_ID> --stat
+qihive diff <RUN_ID> --task t1 --output t1.patch
 ```
+
+> mock 网关启动日志会记录 `[mock] role=planner|worker|verifier protocol=... model=...`（同时可通过 `MOCK_GATEWAY_LOG=<PATH>` 追加写入文件），便于核对各角色实际请求的模型；`MOCK_GATEWAY_CONFLICT=1` 时 Worker 统一写入 `qihive-conflict.txt` 且各任务内容不同，用于触发集成合并冲突。
 
 预期：M0 `--print` 单 Agent 模式仍生成 `qihive-demo.txt`；集群 `qihive run` 为各任务创建独立 worktree 并生成 `qihive-demo-<task-id>.txt`，`qihive plan` 输出 4 个任务（t1 → t2/t3 → t4）的 DAG 摘要与拓扑分层；`qihive run` 在 `QIHIVE_HOME/runs/<run-id>/` 生成 `run.json`、`plan.json`、`events.jsonl`、任务快照、校验结果（`tasks/<id>/verifications/attempt-N.json`）、补丁、`report.md` 与 `summary.json`，保留 `qihive/<run-id>/<task-id>` 分支且不修改主工作区。若任务配置了 `verify_commands` 或仓库存在 `Cargo.toml`，`auto` 模式会依次执行命令与 LLM 审查并在 `summary.json`/报告中记录 `verifier=composite`；设置 `MOCK_GATEWAY_VERIFY_FAIL_FIRST` 时首次校验返回 `failed`，任务在同一 worktree/分支/会话内携带 feedback 返工，第二次校验通过。默认策略下示例 `run_shell` 会返回 `command_denied` 并产生 `ShellAudit` 拒绝记录，Worker 容错后仍完成任务；追加 `--allow-shell` 则示例 Shell 放行并产生 `ShellAudit` 放行记录。
 
@@ -348,6 +429,8 @@ qihive run "为 Demo 添加示例功能（返工演示）" --agents 1 --print \
 | --- | --- |
 | `--provider <openai\|anthropic>` | 模型服务协议；默认 `openai` |
 | `--model <MODEL>` | 模型名；默认 OpenAI 为 `gpt-4.1-mini`，Anthropic 为 `claude-sonnet-4-5` |
+| `--planner-model <MODEL>` | Planner 角色模型（M1.5；未指定时回退到 `--model`） |
+| `--verifier-model <MODEL>` | Verifier 角色模型（M1.5；未指定时回退到 `--model`） |
 | `--base-url <URL>` | 服务根地址（默认已包含 `/v1`）；OpenAI 追加 `/chat/completions`，Anthropic 追加 `/messages` |
 | `--api-key <KEY>` | API Key；推荐改用环境变量或配置文件，避免出现在进程参数中 |
 | `--cwd <DIR>` | 工作目录；所有文件工具限制在该目录内，默认当前目录 |
@@ -384,7 +467,9 @@ qihive run "为 Demo 添加示例功能（返工演示）" --agents 1 --print \
 ```toml
 # 所有字段均可省略；未知字段会报错以尽早发现拼写问题
 provider = "openai"                     # openai | anthropic
-model = "gpt-4.1-mini"
+model = "gpt-4.1-mini"                  # Worker 模型
+planner_model = "gpt-4.1-mini"          # 可选；未指定时回退到 model
+verifier_model = "gpt-4.1-mini"         # 可选；未指定时回退到 model
 base_url = "https://api.openai.com/v1"  # 需包含 /v1 等版本前缀
 api_key = "sk-..."                      # 更推荐使用环境变量
 yolo = false
@@ -400,7 +485,9 @@ system_prompt = "你是一个专注编码任务的助手……"
 | --- | --- | --- |
 | `QIHIVE_HOME` | — | 数据根目录，默认 `~/.qihive`；配置文件与会话都在其下 |
 | `QIHIVE_PROVIDER` | `provider` | `openai` / `anthropic` |
-| `QIHIVE_MODEL` | `model` | 模型名 |
+| `QIHIVE_MODEL` | `model` | Worker 模型名 |
+| `QIHIVE_PLANNER_MODEL` | `planner_model` | Planner 角色模型名（未设置时回退到 `model`） |
+| `QIHIVE_VERIFIER_MODEL` | `verifier_model` | Verifier 角色模型名（未设置时回退到 `model`） |
 | `QIHIVE_BASE_URL` | `base_url` | 必须以 `http://` 或 `https://` 开头 |
 | `QIHIVE_API_KEY` | `api_key` | 通用 API Key |
 | `OPENAI_API_KEY` | `api_key` | 当 provider 为 openai 且未设置 `QIHIVE_API_KEY` 时回退读取 |
@@ -557,11 +644,11 @@ cargo test
 cargo build --release
 ```
 
-当前覆盖（共 **191** 个测试，全部通过）：
+当前覆盖（共 **206** 个测试，全部通过）：
 
 | 测试文件 | 数量 | 覆盖内容 |
 | --- | --- | --- |
-| `src/**` 单元测试 | 84 | M0 既有测试 + M1.0 数据模型序列化、DAG 校验/环/深度/就绪/写范围冲突、调度状态机骨架、Planner Schema 校验/路径/命令策略/修复逻辑、plan 输出格式 + M1.2 预算账本（70%/90%/100% 阈值、跨尝试共享、预算追加与重置、任务隔离）+ M1.3 Verifier 输出 Schema 解析/反馈合成/命令合并去重/冲突标记检测 + M1.4 预算恢复/集群 TUI 状态机与 TestBackend 渲染 |
+| `src/**` 单元测试 | 91 | M0 既有测试 + M1.0 数据模型序列化、DAG 校验/环/深度/就绪/写范围冲突、调度状态机骨架、Planner Schema 校验/路径/命令策略/修复逻辑、plan 输出格式 + M1.2 预算账本（70%/90%/100% 阈值、跨尝试共享、预算追加与重置、任务隔离）+ M1.3 Verifier 输出 Schema 解析/反馈合成/命令合并去重/冲突标记检测 + M1.4 预算恢复/集群 TUI 状态机与 TestBackend 渲染 + M1.5 角色模型配置优先级/按角色用量/计划确认交互/单任务视图与窄终端安全 |
 | `tests/agent_loop.rs` | 12 | 完整工具循环与事件、自动/拒绝/交互权限、`AllowSession`、流式中取消、工具调用中取消与历史修复、最大轮数、Token 预算、流式错误、非法参数、会话持久化与续聊、单轮多工具调用 |
 | `tests/tools.rs` | 10 | 读写编辑列表搜索全流程、CRLF 兼容、路径越界拒绝、未知工具与非法参数、Shell 输出/非零退出/超时/取消/截断、Shell 子进程环境剔除敏感变量 |
 | `tests/provider_http.rs` | 6 | 本地 mock HTTP 服务器验证 OpenAI 与 Anthropic 真实 HTTP 流式请求头/请求体/拆包解析、500 重试一次成功、503 重试后中文错误、401 不重试与中文提示、Planner 强制 `tool_choice` 请求 |
@@ -576,6 +663,8 @@ cargo build --release
 | `tests/cluster_shell_policy.rs` | 6 | 集群 Shell 策略：白名单/黑名单/控制符校验、`--allow-shell` 仍拒危险命令、计划与 CLI 校验命令汇总、`GuardedShellTool` 执行放行/拒绝并广播 `ShellAudit`、`ToolRegistry` 替换 `run_shell` |
 | `tests/cli_run.rs` | 5 | `qihive run --plan-file --agents 2 --json` 端到端（本地 mock HTTP Provider + 真实 git 仓库）：独立 LLM Verifier 请求与只读工具集、校验结果落盘与 token 记账、产物、分支、事件、`ShellAudit` 拒绝与 `command_denied` 回填、原仓库未改、HTTP 请求体、`--agents 0/17` 拒绝、非法 `--verify-command` 拒绝、非法计划退出码 4、帮助信息 |
 | `tests/cli_cluster_ops.rs` | 3 | M1.4 CLI 端到端：`runs --json`/文本列表、`attach` 摘要与 `--json`、文件锁阻止并发 `resume`、`resume <RUN_ID>` 恢复 Verifying 任务并续写事件、终态 `resume`/`run --resume` 提示、`clean <RUN_ID>`/`--all` 清理 worktree 保留分支、缺失 Run 错误、各子命令帮助 |
+| `tests/cluster_integration.rs` | 2 | M1.5 集成合并：按拓扑顺序合并任务分支、不修改 main/用户工作区、导出 `integration.diff`、冲突时保留冲突文件与信息并中止当前合并 |
+| `tests/cli_m15.rs` | 6 | M1.5 CLI 端到端：角色模型与按角色用量（CLI 参数与 `config.toml`）、integration 合并成功（集成分支/`integration.diff`/报告）、合并冲突退出码 5 与补丁保留、默认 `none` 不创建集成分支、`qihive diff`（整 Run/任务/`--stat`/`--output`/`--export`）、`--plan-review` 非交互退出码 6 且不创建 worktree、`--yes` 自动确认 |
 
 ### Windows 实机验证（release 二进制 + 本地 mock 网关）
 
@@ -599,6 +688,12 @@ cargo build --release
   - Anthropic 协议 `qihive run ... --agents 2 --allow-shell --print`：4 个任务全部完成，mock 网关记录 4 次 Verifier 请求。
   - `qihive clean`：构造 `--verify-command "git grep -q NEVER_PRESENT -- README.md" --max-attempts 1` 失败 Run，失败任务保留 worktree；`qihive clean <RUN_ID>` 清理 worktree 1 个并输出「分支与补丁已保留」，对应 `qihive/<run-id>/t1` 分支仍存在，主工作区干净。
   - 集群 TUI 多面板通过 `TestBackend` 测试覆盖顶部预算、任务 DAG、实时输出、校验与 Diff、事件日志、窄终端安全与快捷键/退出确认（当前非交互 CI 环境无法人工驱动真实终端按键）。
+- M1.5 运行（Windows 10 release 二进制 `target/release/qihive.exe` + `target/release/examples/mock_gateway.exe`，临时仓库位于 `target/m15-verify`）：
+  - 角色模型（OpenAI 协议，LLM 规划 + `--verify llm`）：`--model mock-worker --planner-model mock-planner --verifier-model mock-verifier`，mock 网关日志记录 `role=planner model=mock-planner` ×1、`role=worker model=mock-worker` ×20、`role=verifier model=mock-verifier` ×4；`summary.json` 记录 `models={worker:mock-worker,planner:mock-planner,verifier:mock-verifier}`、`role_usage={planner_tokens:500,worker_tokens:5152,verifier_tokens:760}`、`total_tokens=6412`，4 个任务全部 `Completed`、退出码 0，主分支与工作区未修改。
+  - 角色模型（Anthropic 协议）：同样 4 任务全部 `Completed`、退出码 0；mock 日志记录 `role=planner model=mock-planner` ×1、`role=worker model=mock-worker` ×20、`role=verifier model=mock-verifier` ×4；`role_usage={planner_tokens:530,worker_tokens:5328,verifier_tokens:800}`、`total_tokens=6658`。
+  - integration 无冲突（OpenAI 协议，2 任务 plan-file，`--merge-strategy integration --plan-review --yes`）：退出码 0，stderr 输出计划摘要，`summary.json.merge.merged_tasks` 为 `t1`/`t2` 均 `merged`、`conflicts=[]`；`qihive/integration/<run-id>` 分支包含两个任务的 `qihive-demo-t*.txt`，`integration.diff` 与 `report.md`「集成合并」章节生成；`main` HEAD 与工作区保持不变。`qihive diff <run-id>` 输出集成分支 diff，`--task t1 --stat` 输出 `qihive-demo-t1.txt | +1 -0`，`--task t1 --output t1.patch` 导出 167 字节单文件补丁。
+  - integration 冲突（Anthropic 协议，`MOCK_GATEWAY_CONFLICT=1`，2 任务均写 `qihive-conflict.txt`）：退出码 5；`summary.json.merge` 记录 `t1` 已合并、`t2` 冲突文件 `["qihive-conflict.txt"]` 与 git 冲突输出；集成分支仅包含 `t1` 内容，`main` 未修改，`patches/t1.diff` 与 `patches/t2.diff` 均保留，`report.md` 含「集成合并」冲突详情与退出码 5；`qihive diff <run-id> --stat` 可查看冲突 Run 的集成分支统计。
+  - `--plan-review`：非交互场景（stdin 为空）未加 `--yes` 时退出码 6，stderr 提示 `--plan-review 需要交互式终端确认；非交互场景请显式添加 --yes 确认计划`，`run.json.status=cancelled`，未创建 `worktrees` 目录与任务目录；`--plan-review --yes` 自动确认并继续执行（见无冲突场景）。
 
 ---
 

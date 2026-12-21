@@ -1000,12 +1000,10 @@ impl Verifier for LlmVerifier {
             }
             let submitted = slot.take();
             if outcome.reason == FinishReason::Error && submitted.is_none() {
-                last_call_error = Some(
-                    outcome
-                        .error
-                        .clone()
-                        .unwrap_or_else(|| "Verifier 模型调用失败".to_string()),
-                );
+                last_call_error =
+                    Some(outcome.error.clone().unwrap_or_else(|| {
+                        format!("Verifier 模型调用失败（模型 {}）", self.model)
+                    }));
                 last_errors.clear();
                 continue;
             }
@@ -1037,13 +1035,15 @@ impl Verifier for LlmVerifier {
         }
         let reason = if let Some(err) = last_call_error {
             format!(
-                "LLM Verifier 模型调用失败（已重试一次）：{}",
-                truncate_chars(&err, 800)
+                "LLM Verifier 模型调用失败（已重试一次）：{}（模型 {}）",
+                truncate_chars(&err, 800),
+                self.model
             )
         } else {
             format!(
-                "LLM Verifier 输出解析失败（已重试一次）：{}",
-                last_errors.join("；")
+                "LLM Verifier 输出解析失败（已重试一次）：{}（模型 {}）",
+                last_errors.join("；"),
+                self.model
             )
         };
         Ok(llm_error_result(ctx, started, &reason, None))

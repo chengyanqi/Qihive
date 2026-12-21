@@ -9,6 +9,7 @@ pub mod aggregate;
 pub mod budget;
 pub mod dag;
 pub mod event;
+pub mod integration;
 pub mod model;
 pub mod planner;
 pub mod scheduler;
@@ -30,6 +31,7 @@ pub use event::{
     accounting_events, emit_accounting_events, ensure_no_persist_error, shared_bus, standalone_bus,
     BusPlannerObserver, ClusterEventBus, WorkerEventSink, EVENT_BUS_CAPACITY,
 };
+pub use integration::{integrate_run, integration_branch_name};
 pub use model::*;
 pub use planner::*;
 pub use scheduler::{DagSchedule, DagScheduler, ScheduleError, TaskCancelRegistry};

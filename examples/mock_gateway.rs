@@ -14,8 +14,10 @@
 //! 用法：`cargo run --example mock_gateway -- openai 18080`
 //!       `cargo run --example mock_gateway -- anthropic 18080`
 
+use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::thread::sleep;
 use std::time::Duration;
 
@@ -25,6 +27,32 @@ use serde_json::{json, Value};
 enum Protocol {
     OpenAi,
     Anthropic,
+}
+
+struct MockConfig {
+    protocol: Protocol,
+    conflict: bool,
+    log_path: Option<PathBuf>,
+}
+
+impl MockConfig {
+    fn log(&self, line: &str) {
+        let text = format!("{line}\n");
+        let _ = io::stderr().write_all(text.as_bytes());
+        if let Some(path) = &self.log_path {
+            if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+                let _ = file.write_all(text.as_bytes());
+            }
+        }
+    }
+}
+
+fn request_model(request: &Value) -> String {
+    request
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("(未指定)")
+        .to_string()
 }
 
 fn main() -> io::Result<()> {
@@ -50,13 +78,32 @@ fn main() -> io::Result<()> {
     println!(
         "示例：qihive --provider {name} --model mock-model --base-url http://127.0.0.1:{port}/v1 --api-key mock-key --print --yolo \"请演示读写文件并执行命令\""
     );
+    let config = MockConfig {
+        protocol,
+        conflict: std::env::var("MOCK_GATEWAY_CONFLICT")
+            .map(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes"
+                )
+            })
+            .unwrap_or(false),
+        log_path: std::env::var("MOCK_GATEWAY_LOG")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from),
+    };
+    if config.conflict {
+        println!("冲突演示模式已开启（MOCK_GATEWAY_CONFLICT=1）：所有任务写入同一文件 qihive-conflict.txt");
+    }
     let mut verify_fail_remaining = std::env::var("MOCK_GATEWAY_VERIFY_FAIL_FIRST")
         .ok()
         .and_then(|value| value.trim().parse::<usize>().ok())
         .unwrap_or(0);
     for incoming in listener.incoming() {
         let mut stream = incoming?;
-        if let Err(err) = handle_connection(protocol, &mut stream, &mut verify_fail_remaining) {
+        if let Err(err) = handle_connection(&config, &mut stream, &mut verify_fail_remaining) {
             eprintln!("[mock] 处理请求失败：{err}");
         }
     }
@@ -64,16 +111,20 @@ fn main() -> io::Result<()> {
 }
 
 fn handle_connection(
-    protocol: Protocol,
+    config: &MockConfig,
     stream: &mut TcpStream,
     verify_fail_remaining: &mut usize,
 ) -> io::Result<()> {
+    let protocol = config.protocol;
     let request = match read_request(stream)? {
         Some(value) => value,
         None => return Ok(()),
     };
+    let model = request_model(&request);
     if is_planner_request(protocol, &request) {
-        eprintln!("[mock] 收到规划请求（协议={protocol:?}，tools 含 submit_plan）");
+        config.log(&format!(
+            "[mock] role=planner protocol={protocol:?} model={model} tools=submit_plan"
+        ));
         let plan = demo_plan();
         let argument_text = plan.to_string();
         let chunks = match protocol {
@@ -87,10 +138,10 @@ fn handle_connection(
         if fail {
             *verify_fail_remaining -= 1;
         }
-        eprintln!(
-            "[mock] 收到 Verifier 请求（协议={protocol:?}，返回 {}）",
+        config.log(&format!(
+            "[mock] role=verifier protocol={protocol:?} model={model} verdict={}",
             if fail { "failed" } else { "passed" }
-        );
+        ));
         let chunks = match protocol {
             Protocol::OpenAi => build_openai_verifier_chunks(fail),
             Protocol::Anthropic => build_anthropic_verifier_chunks(fail),
@@ -99,11 +150,21 @@ fn handle_connection(
     }
     let tool_results = count_tool_results(protocol, &request);
     log_tool_results(protocol, &request);
-    eprintln!("[mock] 收到请求（协议={protocol:?}，已完成工具数={tool_results}）");
-    let demo_suffix = extract_task_id(&request)
+    let task_id = extract_task_id(&request);
+    config.log(&format!(
+        "[mock] role=worker protocol={protocol:?} model={model} task={} tool_results={tool_results}",
+        task_id.as_deref().unwrap_or("-")
+    ));
+    let demo_suffix = task_id
+        .as_deref()
         .map(|task_id| format!("-{task_id}"))
         .unwrap_or_default();
-    let (preamble, tool, final_text) = plan_step(tool_results, &demo_suffix);
+    let (preamble, tool, final_text) = plan_step(
+        tool_results,
+        task_id.as_deref(),
+        &demo_suffix,
+        config.conflict,
+    );
     let chunks = match protocol {
         Protocol::OpenAi => build_openai_chunks(tool_results, preamble, tool, final_text),
         Protocol::Anthropic => build_anthropic_chunks(tool_results, preamble, tool, final_text),
@@ -435,14 +496,65 @@ fn extract_task_id(request: &Value) -> Option<String> {
 
 fn plan_step(
     step: usize,
+    task_id: Option<&str>,
     demo_suffix: &str,
+    conflict: bool,
 ) -> (&'static str, Option<(&'static str, Value)>, &'static str) {
-    let file_name = format!("qihive-demo{demo_suffix}.txt");
+    let task_label = task_id.unwrap_or("unknown");
+    let file_name = if conflict {
+        "qihive-conflict.txt".to_string()
+    } else {
+        format!("qihive-demo{demo_suffix}.txt")
+    };
     let shell_command = if cfg!(windows) {
         format!("Get-Content -Raw -Encoding UTF8 {file_name}")
     } else {
         format!("cat {file_name}")
     };
+    if conflict {
+        let initial_content = format!("来源：{task_label}\n");
+        let edited_content = format!("完成：{task_label}");
+        return match step {
+            0 => (
+                "我先创建冲突演示文件。",
+                Some((
+                    "write_file",
+                    json!({"path": file_name, "content": initial_content}),
+                )),
+                "",
+            ),
+            1 => (
+                "修改冲突演示文件内容。",
+                Some((
+                    "edit_file",
+                    json!({
+                        "path": file_name,
+                        "old_string": format!("来源：{task_label}"),
+                        "new_string": edited_content
+                    }),
+                )),
+                "",
+            ),
+            2 => (
+                "读取文件确认修改结果。",
+                Some(("read_file", json!({"path": file_name}))),
+                "",
+            ),
+            3 => (
+                "执行命令查看文件内容。",
+                Some((
+                    "run_shell",
+                    json!({"command": shell_command, "timeout_secs": 15}),
+                )),
+                "",
+            ),
+            _ => (
+                "",
+                None,
+                "已完成冲突演示任务的端到端修改（所有任务写入同一文件以触发合并冲突）。",
+            ),
+        };
+    }
     match step {
         0 => (
             "我先创建演示文件。",

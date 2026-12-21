@@ -5,6 +5,7 @@
 
 use std::path::PathBuf;
 
+use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
 use super::budget::RunBudget;
@@ -367,6 +368,163 @@ impl VerificationResult {
 /// M0 过渡别名：新的校验结果统一使用 [`VerificationResult`]
 pub type VerificationReport = VerificationResult;
 
+/// 合并策略（`--merge-strategy`）：默认不自动合并；`integration` 仅合并到 `qihive/integration/<run-id>`
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeStrategy {
+    /// 默认：不自动合并，仅保留任务分支与补丁
+    #[default]
+    #[value(name = "none")]
+    None,
+    /// 把成功任务分支按拓扑顺序合并到 `qihive/integration/<run-id>`
+    #[value(name = "integration")]
+    Integration,
+}
+
+impl MergeStrategy {
+    /// 中文标签
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "none（不自动合并）",
+            Self::Integration => "integration（合并到 qihive/integration/<run-id>）",
+        }
+    }
+
+    /// 配置/CLI 取值名
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Integration => "integration",
+        }
+    }
+}
+
+/// 各角色使用的模型名（M1.5 角色模型分离）
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelRoles {
+    #[serde(default)]
+    pub worker: String,
+    #[serde(default)]
+    pub planner: String,
+    #[serde(default)]
+    pub verifier: String,
+}
+
+impl ModelRoles {
+    /// 所有角色共用同一模型
+    pub fn shared(model: impl Into<String>) -> Self {
+        let model = model.into();
+        Self {
+            worker: model.clone(),
+            planner: model.clone(),
+            verifier: model,
+        }
+    }
+}
+
+/// 按角色统计的 token 用量（输入 + 输出）
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleUsage {
+    #[serde(default)]
+    pub planner_tokens: u64,
+    #[serde(default)]
+    pub worker_tokens: u64,
+    #[serde(default)]
+    pub verifier_tokens: u64,
+}
+
+impl RoleUsage {
+    /// 三角色合计
+    pub fn total(&self) -> u64 {
+        self.planner_tokens
+            .saturating_add(self.worker_tokens)
+            .saturating_add(self.verifier_tokens)
+    }
+}
+
+/// 集成合并中单个任务的结果类型
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeTaskStatus {
+    /// 已产生新的合并提交
+    Merged,
+    /// 分支已包含在集成分支中，无需合并
+    AlreadyUpToDate,
+    /// 任务没有新增提交（补丁为空）
+    NoChanges,
+}
+
+impl MergeTaskStatus {
+    /// 中文标签
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Merged => "已合并",
+            Self::AlreadyUpToDate => "已是最新",
+            Self::NoChanges => "无改动",
+        }
+    }
+}
+
+/// 已合并任务记录
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergedTask {
+    pub task_id: TaskId,
+    pub branch: String,
+    pub commit_sha: Option<String>,
+    pub status: MergeTaskStatus,
+}
+
+/// 跳过合并的任务（分支缺失、任务未成功等）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeSkipped {
+    pub task_id: TaskId,
+    pub branch: Option<String>,
+    pub reason: String,
+}
+
+/// 合并冲突详情
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeConflict {
+    pub task_id: TaskId,
+    pub branch: String,
+    /// 冲突文件列表
+    pub files: Vec<String>,
+    /// git 冲突输出摘要
+    pub message: String,
+}
+
+/// 集成合并报告（写入 summary.json 与 report.md）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeReport {
+    pub strategy: MergeStrategy,
+    pub integration_branch: String,
+    pub base_commit: String,
+    #[serde(default)]
+    pub merged_tasks: Vec<MergedTask>,
+    #[serde(default)]
+    pub skipped_tasks: Vec<MergeSkipped>,
+    #[serde(default)]
+    pub conflicts: Vec<MergeConflict>,
+    #[serde(default)]
+    pub errors: Vec<String>,
+    /// 集成分支相对基线的完整补丁路径（`<run-dir>/integration.diff`）
+    pub integration_diff_path: Option<String>,
+    #[serde(default)]
+    pub diff_stat: String,
+}
+
+impl MergeReport {
+    /// 是否存在合并冲突
+    pub fn has_conflicts(&self) -> bool {
+        !self.conflicts.is_empty()
+    }
+
+    /// 是否发生任何合并错误（冲突或 git 失败）
+    pub fn has_problems(&self) -> bool {
+        self.has_conflicts() || !self.errors.is_empty()
+    }
+}
+
 /// Run 总体状态
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -450,6 +608,20 @@ pub struct RunSnapshot {
     /// 是否保留全部 worktree
     #[serde(default)]
     pub keep_worktrees: bool,
+    /// Planner 角色模型（M1.5；旧 run.json 缺省时回退到 worker 模型）
+    #[serde(default)]
+    pub planner_model: Option<String>,
+    /// Verifier 角色模型（M1.5；旧 run.json 缺省时回退到 worker 模型）
+    #[serde(default)]
+    pub verifier_model: Option<String>,
+    /// 合并策略（M1.5；恢复时沿用）
+    #[serde(default)]
+    pub merge_strategy: MergeStrategy,
+    /// 按角色持久化的 token 用量（用于恢复后继续统计角色用量）
+    #[serde(default)]
+    pub planner_tokens: u64,
+    #[serde(default)]
+    pub verifier_tokens: u64,
 }
 
 impl RunSnapshot {
@@ -468,6 +640,11 @@ impl RunSnapshot {
             allow_shell: false,
             allow_planner_commands: false,
             keep_worktrees: false,
+            planner_model: None,
+            verifier_model: None,
+            merge_strategy: MergeStrategy::None,
+            planner_tokens: 0,
+            verifier_tokens: 0,
         }
     }
 }
@@ -544,6 +721,15 @@ pub struct RunSummary {
     pub total_turns: u32,
     #[serde(default)]
     pub duration_ms: u64,
+    /// 各角色使用的模型（M1.5）
+    #[serde(default)]
+    pub models: ModelRoles,
+    /// 按角色统计的 token 用量（M1.5）
+    #[serde(default)]
+    pub role_usage: RoleUsage,
+    /// 集成合并报告（仅 `--merge-strategy integration` 时存在）
+    #[serde(default)]
+    pub merge: Option<MergeReport>,
     pub integration_branch: Option<String>,
     pub report_path: Option<String>,
     pub patches_dir: Option<String>,

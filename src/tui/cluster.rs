@@ -40,9 +40,10 @@ use crate::event::AgentEvent;
 use crate::tui::state::{ChatItem, ToolStatus};
 use crate::util::{now_unix, truncate_chars};
 
-/// 校验与 Diff 面板的视图
+/// 单任务详情面板的视图
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DetailView {
+    Output,
     Verification,
     Patch,
     History,
@@ -52,17 +53,27 @@ impl DetailView {
     /// 中文标签
     pub fn label(self) -> &'static str {
         match self {
-            Self::Verification => "校验详情",
-            Self::Patch => "补丁浏览",
+            Self::Output => "实时输出",
+            Self::Verification => "校验结果",
+            Self::Patch => "补丁 Diff",
             Self::History => "历史尝试",
         }
     }
 
     fn next(self) -> Self {
         match self {
+            Self::Output => Self::Verification,
             Self::Verification => Self::Patch,
             Self::Patch => Self::History,
-            Self::History => Self::Verification,
+            Self::History => Self::Output,
+        }
+    }
+
+    fn next_multi(self) -> Self {
+        match self {
+            Self::Verification => Self::Patch,
+            Self::Patch => Self::History,
+            Self::History | Self::Output => Self::Verification,
         }
     }
 }
@@ -257,6 +268,8 @@ pub struct ClusterAppState {
     pub task_order: Vec<String>,
     pub selected: usize,
     pub detail_view: DetailView,
+    /// 单任务聚焦视图（Tab 切换；隐藏任务列表，全屏展示选中任务的输出/校验/补丁/历史）
+    pub single_task_view: bool,
     pub detail_scroll: u16,
     pub events: VecDeque<String>,
     pub budget_warning: Option<String>,
@@ -305,6 +318,7 @@ impl ClusterAppState {
             task_order: Vec::new(),
             selected: 0,
             detail_view: DetailView::Verification,
+            single_task_view: false,
             detail_scroll: 0,
             events: VecDeque::new(),
             budget_warning: None,
@@ -752,10 +766,33 @@ impl ClusterAppState {
             view.error = task.error.clone();
         }
         self.push_log(format!(
-            "Run 结束：{}（{} tokens）",
+            "Run 结束：{}（{} tokens：Planner {} / Worker {} / Verifier {}）",
             summary.status.label(),
-            summary.total_tokens
+            summary.total_tokens,
+            summary.role_usage.planner_tokens,
+            summary.role_usage.worker_tokens,
+            summary.role_usage.verifier_tokens
         ));
+        if let Some(merge) = &summary.merge {
+            if merge.has_conflicts() {
+                self.push_log(format!(
+                    "集成合并冲突 {} 个任务（退出码 5）：{}",
+                    merge.conflicts.len(),
+                    merge
+                        .conflicts
+                        .iter()
+                        .map(|conflict| conflict.task_id.as_str())
+                        .collect::<Vec<_>>()
+                        .join("、")
+                ));
+            } else {
+                self.push_log(format!(
+                    "集成合并完成：{}（合并 {} 个任务）",
+                    merge.integration_branch,
+                    merge.merged_tasks.len()
+                ));
+            }
+        }
         if let Some(path) = &summary.report_path {
             self.push_log(format!("报告：{path}"));
         }
@@ -887,10 +924,32 @@ impl ClusterAppState {
                 self.dirty = true;
             }
             KeyCode::Char('v') | KeyCode::Char('V') => {
-                self.detail_view = self.detail_view.next();
+                self.detail_view = if self.single_task_view {
+                    self.detail_view.next()
+                } else {
+                    self.detail_view.next_multi()
+                };
                 self.detail_scroll = 0;
                 self.load_patch_if_needed();
                 self.push_log(format!("切换视图：{}", self.detail_view.label()));
+            }
+            KeyCode::Char('1') => self.select_detail_view(DetailView::Output),
+            KeyCode::Char('2') => self.select_detail_view(DetailView::Verification),
+            KeyCode::Char('3') => self.select_detail_view(DetailView::Patch),
+            KeyCode::Char('4') => self.select_detail_view(DetailView::History),
+            KeyCode::Tab => {
+                self.single_task_view = !self.single_task_view;
+                if !self.single_task_view && self.detail_view == DetailView::Output {
+                    self.detail_view = DetailView::Verification;
+                }
+                self.detail_scroll = 0;
+                self.load_patch_if_needed();
+                self.dirty = true;
+                self.push_log(if self.single_task_view {
+                    "切换为单任务聚焦视图（Tab 返回多面板）"
+                } else {
+                    "切换为多面板视图"
+                });
             }
             KeyCode::Char('C') => {
                 if !self.read_only && !self.finished {
@@ -945,11 +1004,18 @@ impl ClusterAppState {
                 self.detail_scroll = 0;
                 self.dirty = true;
             }
-            KeyCode::Tab => {
-                self.push_log("Tab：切换焦点（当前面板保持只读滚动）");
-            }
             _ => {}
         }
+    }
+
+    /// 直接切换到指定详情视图并进入单任务聚焦模式（数字键 1～4）
+    fn select_detail_view(&mut self, view: DetailView) {
+        self.detail_view = view;
+        self.single_task_view = true;
+        self.detail_scroll = 0;
+        self.load_patch_if_needed();
+        self.dirty = true;
+        self.push_log(format!("查看单任务视图：{}", view.label()));
     }
 
     /// 定时刷新墙钟显示
@@ -964,39 +1030,109 @@ impl ClusterAppState {
 // 绘制
 // ---------------------------------------------------------------------------
 
-/// 绘制集群多面板界面
+/// 绘制集群多面板界面（窄终端自动改为纵向堆叠，保证不 panic 且信息可读）
 pub fn draw_cluster(frame: &mut Frame, state: &mut ClusterAppState) {
     let area = frame.area();
-    if area.width < 10 || area.height < 4 {
-        let paragraph = Paragraph::new("终端尺寸过小");
+    if area.width < 20 || area.height < 6 {
+        let paragraph = Paragraph::new(format!(
+            "终端尺寸过小（当前 {}x{}，至少 20x6）",
+            area.width, area.height
+        ));
         frame.render_widget(paragraph, area);
         return;
     }
-    let outer = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Min(4),
-            Constraint::Length(4),
-            Constraint::Length(1),
-        ])
-        .split(area);
-    draw_top_bar(frame, state, outer[0]);
-    let body = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(36), Constraint::Percentage(64)])
-        .split(outer[1]);
-    draw_task_panel(frame, state, body[0]);
-    let right = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
-        .split(body[1]);
-    draw_output_panel(frame, state, right[0]);
-    draw_detail_panel(frame, state, right[1]);
-    draw_event_panel(frame, state, outer[2]);
-    draw_help_bar(frame, outer[3]);
+    if state.single_task_view {
+        draw_single_task_layout(frame, state, area);
+    } else {
+        draw_multi_panel_layout(frame, state, area);
+    }
     if state.confirm_quit {
         draw_confirm_modal(frame, area);
+    }
+}
+
+fn draw_single_task_layout(frame: &mut Frame, state: &mut ClusterAppState, area: Rect) {
+    let show_events = area.height >= 10;
+    let constraints = if show_events {
+        vec![
+            Constraint::Length(1),
+            Constraint::Min(4),
+            Constraint::Length(3),
+            Constraint::Length(1),
+        ]
+    } else {
+        vec![
+            Constraint::Length(1),
+            Constraint::Min(2),
+            Constraint::Length(1),
+        ]
+    };
+    let outer = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(constraints)
+        .split(area);
+    draw_top_bar(frame, state, outer[0]);
+    draw_single_task_panel(frame, state, outer[1]);
+    if show_events {
+        draw_event_panel(frame, state, outer[2]);
+        draw_help_bar(frame, outer[3]);
+    } else {
+        draw_help_bar(frame, outer[2]);
+    }
+}
+
+fn draw_multi_panel_layout(frame: &mut Frame, state: &mut ClusterAppState, area: Rect) {
+    let show_events = area.height >= 12;
+    let constraints = if show_events {
+        vec![
+            Constraint::Length(1),
+            Constraint::Min(4),
+            Constraint::Length(3),
+            Constraint::Length(1),
+        ]
+    } else {
+        vec![
+            Constraint::Length(1),
+            Constraint::Min(3),
+            Constraint::Length(1),
+        ]
+    };
+    let outer = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(constraints)
+        .split(area);
+    draw_top_bar(frame, state, outer[0]);
+    if area.width >= 96 {
+        let body = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(36), Constraint::Percentage(64)])
+            .split(outer[1]);
+        draw_task_panel(frame, state, body[0]);
+        let right = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+            .split(body[1]);
+        draw_output_panel(frame, state, right[0]);
+        draw_detail_panel(frame, state, right[1]);
+    } else {
+        // 窄终端：纵向堆叠任务列表、实时输出、校验与 Diff，避免横向挤压
+        let body = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length((outer[1].height / 4).clamp(4, 8)),
+                Constraint::Min(3),
+                Constraint::Min(3),
+            ])
+            .split(outer[1]);
+        draw_task_panel(frame, state, body[0]);
+        draw_output_panel(frame, state, body[1]);
+        draw_detail_panel(frame, state, body[2]);
+    }
+    if show_events {
+        draw_event_panel(frame, state, outer[2]);
+        draw_help_bar(frame, outer[3]);
+    } else {
+        draw_help_bar(frame, outer[2]);
     }
 }
 
@@ -1020,6 +1156,21 @@ fn draw_top_bar(frame: &mut Frame, state: &ClusterAppState, area: Rect) {
     };
     let goal = truncate_chars(&state.goal.replace('\n', " "), 36);
     let active = state.active_count();
+    if area.width < 80 {
+        // 窄终端使用紧凑状态栏，避免关键信息被截断
+        let compact = format!(
+            " Qihive · {} · 预算 {}/{} ({percent}%) · 活跃 {}/{} · {status_text} ",
+            state.run_id, state.spent_tokens, state.budget_limit, active, state.agents_limit
+        );
+        let paragraph = Paragraph::new(Line::from(Span::styled(
+            truncate_chars(&compact, area.width.saturating_sub(1) as usize),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )));
+        frame.render_widget(paragraph, area);
+        return;
+    }
     let spans = vec![
         Span::styled(
             format!(" Qihive Run · {} · {goal} ", state.run_id),
@@ -1083,13 +1234,14 @@ fn draw_task_panel(frame: &mut Frame, state: &ClusterAppState, area: Rect) {
         } else {
             Style::default().fg(task_status_color(task.status))
         };
+        let title_width = area.width.saturating_sub(24).max(8) as usize;
         let mut spans = vec![
             Span::styled(format!("{marker}{status} "), style),
             Span::styled(
                 format!("{} ", task.task_id),
                 Style::default().fg(Color::White),
             ),
-            Span::raw(truncate_chars(&task.title, 20)),
+            Span::raw(truncate_chars(&task.title, title_width)),
         ];
         if task.attempt > 0 {
             spans.push(Span::styled(
@@ -1097,12 +1249,18 @@ fn draw_task_panel(frame: &mut Frame, state: &ClusterAppState, area: Rect) {
                 Style::default().fg(Color::DarkGray),
             ));
         }
-        if task
-            .verification
-            .as_ref()
-            .is_some_and(|result| result.degraded)
-        {
-            spans.push(Span::styled(" [降级]", Style::default().fg(Color::Yellow)));
+        if let Some(verification) = &task.verification {
+            if !verification.ok() {
+                spans.push(Span::styled(
+                    format!(" [{}]", verification.verdict_label()),
+                    Style::default().fg(Color::Red),
+                ));
+            } else if verification.degraded {
+                spans.push(Span::styled(" [降级]", Style::default().fg(Color::Yellow)));
+            }
+        }
+        if task.error.is_some() {
+            spans.push(Span::styled(" [错误]", Style::default().fg(Color::Red)));
         }
         lines.push(Line::from(spans));
         if !task.depends_on.is_empty() {
@@ -1110,6 +1268,18 @@ fn draw_task_panel(frame: &mut Frame, state: &ClusterAppState, area: Rect) {
                 format!("      └─ 依赖 {}", task.depends_on.join("、")),
                 Style::default().fg(Color::DarkGray),
             )));
+        }
+        if selected {
+            if let Some(error) = &task.error {
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "      ✗ {}：{}",
+                        error.code,
+                        truncate_chars(&error.message.replace('\n', " "), title_width + 12)
+                    ),
+                    Style::default().fg(Color::Red),
+                )));
+            }
         }
     }
     lines.push(Line::default());
@@ -1119,6 +1289,10 @@ fn draw_task_panel(frame: &mut Frame, state: &ClusterAppState, area: Rect) {
     )));
     lines.push(Line::from(Span::styled(
         "      [返工中][完成][失败][已跳过][已取消]",
+        Style::default().fg(Color::DarkGray),
+    )));
+    lines.push(Line::from(Span::styled(
+        "      Tab 单任务视图 · 1-4 输出/校验/补丁/历史",
         Style::default().fg(Color::DarkGray),
     )));
     let paragraph = Paragraph::new(lines)
@@ -1155,9 +1329,10 @@ fn draw_output_panel(frame: &mut Frame, state: &mut ClusterAppState, area: Rect)
         }
         None => (" 实时输出 ".to_string(), vec![Line::from("暂无任务")]),
     };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(Span::styled(title, Style::default().fg(Color::Cyan)));
+    let block = Block::default().borders(Borders::ALL).title(Span::styled(
+        truncate_chars(&title, area.width.saturating_sub(2) as usize),
+        Style::default().fg(Color::Cyan),
+    ));
     let paragraph = Paragraph::new(lines)
         .block(block)
         .wrap(Wrap { trim: false });
@@ -1175,7 +1350,6 @@ fn build_conversation_lines(task: &ClusterTaskView) -> Vec<Line<'static>> {
             ),
             Style::default().fg(Color::DarkGray),
         )));
-        return lines;
     }
     for item in &task.items {
         match item {
@@ -1240,22 +1414,69 @@ fn build_conversation_lines(task: &ClusterTaskView) -> Vec<Line<'static>> {
             }
         }
     }
+    if let Some(error) = &task.error {
+        lines.push(Line::from(Span::styled(
+            format!("✗ 任务错误 [{}]：{}", error.code, error.message),
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        )));
+    }
     lines
 }
 
 fn draw_detail_panel(frame: &mut Frame, state: &ClusterAppState, area: Rect) {
-    let title = format!(" 校验与 Diff · {}（按 v 切换） ", state.detail_view.label());
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(Span::styled(title, Style::default().fg(Color::Cyan)));
+    let title = format!(
+        " 校验与 Diff · {}（按 v 切换，Tab 单任务） ",
+        state.detail_view.label()
+    );
+    let block = Block::default().borders(Borders::ALL).title(Span::styled(
+        truncate_chars(&title, area.width.saturating_sub(2) as usize),
+        Style::default().fg(Color::Cyan),
+    ));
     let lines = match state.selected_task() {
         Some(task) => match state.detail_view {
+            DetailView::Output => build_conversation_lines(task),
             DetailView::Verification => build_verification_lines(task),
             DetailView::Patch => build_patch_lines(task),
             DetailView::History => build_history_lines(task),
         },
         None => vec![Line::from("暂无任务")],
     };
+    let paragraph = Paragraph::new(lines)
+        .block(block)
+        .scroll((state.detail_scroll, 0))
+        .wrap(Wrap { trim: false });
+    frame.render_widget(paragraph, area);
+}
+
+fn draw_single_task_panel(frame: &mut Frame, state: &mut ClusterAppState, area: Rect) {
+    state.load_patch_if_needed();
+    let (title, lines) = match state.selected_task() {
+        Some(task) => {
+            let title = format!(
+                " 单任务视图 · {} · {} [{} · 尝试 {}/{}] · {} ",
+                task.task_id,
+                truncate_chars(&task.title, 20),
+                task.status.label(),
+                task.attempt,
+                task.max_attempts,
+                state.detail_view.label()
+            );
+            let lines = match state.detail_view {
+                DetailView::Output => build_conversation_lines(task),
+                DetailView::Verification => build_verification_lines(task),
+                DetailView::Patch => build_patch_lines(task),
+                DetailView::History => build_history_lines(task),
+            };
+            (title, lines)
+        }
+        None => (" 单任务视图 ".to_string(), vec![Line::from("暂无任务")]),
+    };
+    let block = Block::default().borders(Borders::ALL).title(Span::styled(
+        truncate_chars(&title, area.width.saturating_sub(2) as usize),
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    ));
     let paragraph = Paragraph::new(lines)
         .block(block)
         .scroll((state.detail_scroll, 0))
@@ -1275,9 +1496,15 @@ fn build_verification_lines(task: &ClusterTaskView) -> Vec<Line<'static>> {
         lines.push(Line::from("最近校验：未开始"));
         if let Some(error) = &task.error {
             lines.push(Line::from(Span::styled(
-                format!("错误：{} - {}", error.code, error.message),
-                Style::default().fg(Color::Red),
+                format!("错误 [{}]：", error.code),
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
             )));
+            for line in error.message.lines().take(6) {
+                lines.push(Line::from(Span::styled(
+                    format!("  {line}"),
+                    Style::default().fg(Color::Red),
+                )));
+            }
         }
         return lines;
     };
@@ -1375,6 +1602,12 @@ fn build_history_lines(task: &ClusterTaskView) -> Vec<Line<'static>> {
         "Tokens：{}，轮次：{}",
         task.tokens_used, task.turns_used
     )));
+    if let Some(error) = &task.error {
+        lines.push(Line::from(Span::styled(
+            format!("错误 [{}]：{}", error.code, error.message),
+            Style::default().fg(Color::Red),
+        )));
+    }
     if task.attempts_history.is_empty() {
         lines.push(Line::from("暂无尝试历史"));
     } else {
@@ -1390,20 +1623,21 @@ fn draw_event_panel(frame: &mut Frame, state: &ClusterAppState, area: Rect) {
         " 事件 / 提示 ",
         Style::default().fg(Color::Cyan),
     ));
+    let max_lines = area.height.saturating_sub(2).max(1) as usize;
     let lines: Vec<Line<'static>> = state
         .events
         .iter()
         .rev()
-        .take(3)
+        .take(max_lines)
         .rev()
-        .map(|line| Line::from(truncate_chars(line, 160)))
+        .map(|line| Line::from(truncate_chars(line, area.width.saturating_sub(2) as usize)))
         .collect();
     let paragraph = Paragraph::new(lines).block(block);
     frame.render_widget(paragraph, area);
 }
 
 fn draw_help_bar(frame: &mut Frame, area: Rect) {
-    let text = "Tab 焦点 · ↑↓ 选任务 · Enter/Ctrl+T 展开工具 · v 校验/补丁/历史 · PgUp/PgDn 滚动 · c 取消任务 · C 取消 Run · Ctrl+Q/q 退出";
+    let text = "Tab 单任务/多面板 · ↑↓ 选任务 · 1-4 输出/校验/补丁/历史 · v 切换视图 · Enter/Ctrl+T 展开工具 · PgUp/PgDn 滚动 · c 取消任务 · C 取消 Run · q 退出";
     let paragraph = Paragraph::new(Line::from(Span::styled(
         truncate_chars(text, area.width as usize),
         Style::default().fg(Color::DarkGray),
@@ -1412,8 +1646,8 @@ fn draw_help_bar(frame: &mut Frame, area: Rect) {
 }
 
 fn draw_confirm_modal(frame: &mut Frame, area: Rect) {
-    let popup_width = area.width.min(60);
-    let popup_height = area.height.min(7);
+    let popup_width = area.width.saturating_sub(2).clamp(16, 60);
+    let popup_height = area.height.saturating_sub(2).clamp(5, 7);
     let popup = Rect {
         x: area.x + (area.width.saturating_sub(popup_width)) / 2,
         y: area.y + (area.height.saturating_sub(popup_height)) / 2,
@@ -1919,6 +2153,13 @@ mod tests {
             total_tokens: 420,
             total_turns: 2,
             duration_ms: 100,
+            models: crate::cluster::ModelRoles::shared("mock"),
+            role_usage: crate::cluster::RoleUsage {
+                planner_tokens: 100,
+                worker_tokens: 300,
+                verifier_tokens: 20,
+            },
+            merge: None,
             integration_branch: None,
             report_path: Some("/tmp/report.md".into()),
             patches_dir: Some("/tmp/patches".into()),
@@ -2051,6 +2292,11 @@ mod tests {
             allow_shell: false,
             allow_planner_commands: false,
             keep_worktrees: false,
+            planner_model: None,
+            verifier_model: None,
+            merge_strategy: crate::cluster::MergeStrategy::None,
+            planner_tokens: 0,
+            verifier_tokens: 0,
         };
         let task = TaskSnapshot {
             task_id: "t1".into(),
@@ -2083,6 +2329,9 @@ mod tests {
                     total_tokens: 420,
                     total_turns: 2,
                     duration_ms: 10,
+                    models: crate::cluster::ModelRoles::shared("mock"),
+                    role_usage: crate::cluster::RoleUsage::default(),
+                    merge: None,
                     integration_branch: None,
                     report_path: None,
                     patches_dir: None,
@@ -2095,5 +2344,134 @@ mod tests {
         assert_eq!(state.status, RunStatus::Completed);
         assert_eq!(state.tasks["t1"].status, TaskStatus::Completed);
         assert!(!state.task_order.is_empty());
+    }
+
+    #[test]
+    fn test_cluster_tui_single_task_view_switches_output_verification_patch_and_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let patches = dir.path().join("patches");
+        std::fs::create_dir_all(&patches).unwrap();
+        std::fs::write(
+            patches.join("t1.diff"),
+            "diff --git a/demo.txt b/demo.txt\n--- a/demo.txt\n+++ b/demo.txt\n@@ -0,0 +1 @@\n+hello diff\n",
+        )
+        .unwrap();
+        let mut state = sample_state();
+        state.run_dir = Some(dir.path().to_path_buf());
+        state.apply_event(&ClusterEvent::TaskStatusChanged {
+            task_id: "t1".into(),
+            from: TaskStatus::Ready,
+            to: TaskStatus::Running,
+            attempt: 1,
+            reason: None,
+        });
+        state.apply_event(&ClusterEvent::Agent {
+            task_id: "t1".into(),
+            worker_id: "w1".into(),
+            attempt: 1,
+            event: AgentEvent::TextDelta("单任务实时输出内容".into()),
+        });
+        state.apply_event(&ClusterEvent::VerificationFinished {
+            task_id: "t1".into(),
+            attempt: 1,
+            result: sample_verification(false),
+        });
+        let cancel = CancellationToken::new();
+        // 数字键 1：单任务实时输出
+        state.handle_key(
+            KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE),
+            &cancel,
+            None,
+        );
+        assert!(state.single_task_view);
+        assert_eq!(state.detail_view, DetailView::Output);
+        let output_text = render_to_text(&mut state, 100, 28);
+        assert!(output_text.contains("单任务视图"));
+        assert!(output_text.contains("单任务实时输出内容"));
+        assert!(output_text.contains("实时输出"));
+        // 数字键 2：校验结果
+        state.handle_key(
+            KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE),
+            &cancel,
+            None,
+        );
+        let verify_text = render_to_text(&mut state, 100, 28);
+        assert!(verify_text.contains("校验结果"));
+        assert!(verify_text.contains("最近校验"));
+        // 数字键 3：补丁 Diff
+        state.handle_key(
+            KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE),
+            &cancel,
+            None,
+        );
+        let patch_text = render_to_text(&mut state, 100, 28);
+        assert!(patch_text.contains("补丁 Diff"));
+        assert!(patch_text.contains("hello diff"));
+        // 数字键 4：历史尝试
+        state.handle_key(
+            KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE),
+            &cancel,
+            None,
+        );
+        let history_text = render_to_text(&mut state, 100, 28);
+        assert!(history_text.contains("历史尝试"));
+        assert!(history_text.contains("任务 t1"));
+        // v 循环视图
+        state.handle_key(
+            KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE),
+            &cancel,
+            None,
+        );
+        assert_eq!(state.detail_view, DetailView::Output);
+        // Tab 返回多面板
+        state.handle_key(
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+            &cancel,
+            None,
+        );
+        assert!(!state.single_task_view);
+        assert_ne!(state.detail_view, DetailView::Output);
+        let multi_text = render_to_text(&mut state, 100, 28);
+        assert!(multi_text.contains("任务 DAG"));
+        assert!(multi_text.contains("校验与 Diff"));
+    }
+
+    #[test]
+    fn test_cluster_tui_error_display_and_narrow_single_view_safe() {
+        let mut state = sample_state();
+        state.apply_event(&ClusterEvent::TaskStatusChanged {
+            task_id: "t1".into(),
+            from: TaskStatus::Ready,
+            to: TaskStatus::Failed,
+            attempt: 3,
+            reason: Some("尝试耗尽".into()),
+        });
+        state.tasks.get_mut("t1").unwrap().error = Some(crate::cluster::TaskFailure {
+            code: "attempts_exhausted".into(),
+            message: "任务多次校验失败，已耗尽尝试次数".into(),
+        });
+        let cancel = CancellationToken::new();
+        state.handle_key(
+            KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE),
+            &cancel,
+            None,
+        );
+        let wide = render_to_text(&mut state, 100, 24);
+        assert!(wide.contains("错误"));
+        assert!(wide.contains("attempts_exhausted"));
+        // 窄终端单任务视图：不 panic 且显示内容
+        let narrow = render_to_text(&mut state, 34, 12);
+        assert!(narrow.contains("单任务视图") || narrow.contains("错误"));
+        // 窄终端多面板：纵向堆叠且不 panic
+        state.handle_key(
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+            &cancel,
+            None,
+        );
+        let narrow_multi = render_to_text(&mut state, 44, 16);
+        assert!(!narrow_multi.trim().is_empty());
+        // 极小终端显示尺寸提示
+        let tiny = render_to_text(&mut state, 12, 4);
+        assert!(tiny.contains("终端尺寸过小"));
     }
 }

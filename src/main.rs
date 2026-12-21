@@ -11,6 +11,7 @@ use qihive::config::{
     config_file_path, load_file_config, missing_api_key_message, process_env_map, resolve_config,
     AppConfig,
 };
+use qihive::diff_command::run_diff_command;
 use qihive::error::{AppError, AppResult};
 use qihive::plan_command::run_plan_command;
 use qihive::print::run_print;
@@ -61,6 +62,9 @@ async fn run() -> AppResult<i32> {
     }
     if let Some(Commands::Clean(args)) = &cli.command {
         return run_clean_command(args, &home);
+    }
+    if let Some(Commands::Diff(args)) = &cli.command {
+        return run_diff_command(args, &home);
     }
     if cli.list_sessions {
         let summaries = list_sessions(&home)?;

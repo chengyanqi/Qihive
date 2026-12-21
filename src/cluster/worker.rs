@@ -91,7 +91,12 @@ impl WorkerEngine {
                 &self.model,
                 &spec.worktree,
             )
-            .map_err(|err| AppError::msg(format!("创建 Worker 会话失败：{err}")))?,
+            .map_err(|err| {
+                AppError::msg(format!(
+                    "创建 Worker 会话失败（模型 {}）：{err}",
+                    self.model
+                ))
+            })?,
         };
         let session_id = session.id().to_string();
         bus.emit(ClusterEvent::WorkerStarted {
