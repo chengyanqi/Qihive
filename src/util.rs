@@ -88,6 +88,11 @@ pub fn make_session_id() -> String {
     format!("{}-{:04x}", format_compact(now_unix()), mixed & 0xffff)
 }
 
+/// 生成 Run ID，例如 `run-20261221-100501-a1b2`
+pub fn make_run_id() -> String {
+    format!("run-{}", make_session_id())
+}
+
 fn splitmix64(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
     let mut z = x;

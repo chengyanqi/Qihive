@@ -9,6 +9,7 @@ pub mod event;
 pub mod plan_command;
 pub mod print;
 pub mod provider;
+pub mod run_command;
 pub mod session;
 pub mod tools;
 pub mod tui;

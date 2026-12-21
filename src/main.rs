@@ -15,6 +15,7 @@ use qihive::error::{AppError, AppResult};
 use qihive::plan_command::run_plan_command;
 use qihive::print::run_print;
 use qihive::provider::{build_http_client, create_provider};
+use qihive::run_command::run_run_command;
 use qihive::session::{format_session_list, list_sessions, Session};
 use qihive::tools::ToolRegistry;
 use qihive::tui::run_tui;
@@ -38,6 +39,9 @@ async fn run() -> AppResult<i32> {
     let home = qihive_home();
     if let Some(Commands::Plan(args)) = &cli.command {
         return run_plan_command(args, &cli, &home).await;
+    }
+    if let Some(Commands::Run(args)) = &cli.command {
+        return run_run_command(args, &cli, &home).await;
     }
     if cli.list_sessions {
         let summaries = list_sessions(&home)?;

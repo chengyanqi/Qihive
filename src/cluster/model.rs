@@ -349,6 +349,8 @@ pub type VerificationReport = VerificationResult;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunStatus {
+    /// 正在运行（仅用于 run.json 快照；RunFinished 时为终态）
+    Running,
     Completed,
     PartiallyCompleted,
     Failed,
@@ -360,6 +362,7 @@ impl RunStatus {
     /// 中文标签
     pub fn label(self) -> &'static str {
         match self {
+            Self::Running => "运行中",
             Self::Completed => "全部完成",
             Self::PartiallyCompleted => "部分完成",
             Self::Failed => "失败",
@@ -367,6 +370,88 @@ impl RunStatus {
             Self::BudgetExhausted => "预算耗尽",
         }
     }
+
+    /// 是否为终态
+    pub fn is_terminal(self) -> bool {
+        !matches!(self, Self::Running)
+    }
+}
+
+/// Run 元信息（写入 run.json）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunMeta {
+    pub run_id: RunId,
+    pub goal: String,
+    pub repo_root: String,
+    pub base_commit: String,
+    pub current_branch: String,
+    pub working_tree_dirty: bool,
+    pub provider: String,
+    pub model: String,
+    pub agents: u32,
+    pub max_attempts: u32,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// run.json 的完整快照：RunMeta + 当前状态与累计用量
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunSnapshot {
+    #[serde(flatten)]
+    pub meta: RunMeta,
+    pub status: RunStatus,
+    #[serde(default)]
+    pub total_tokens: u64,
+    #[serde(default)]
+    pub total_turns: u32,
+}
+
+impl RunSnapshot {
+    /// 创建初始 Run 快照（Running）
+    pub fn new(meta: RunMeta) -> Self {
+        Self {
+            meta,
+            status: RunStatus::Running,
+            total_tokens: 0,
+            total_turns: 0,
+        }
+    }
+}
+
+/// 任务一次尝试的提交记录（写入 task.json）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttemptCommit {
+    pub attempt: u32,
+    pub commit_sha: Option<String>,
+    pub head_sha: String,
+    pub diff_stat: String,
+    pub diff_sha256: String,
+}
+
+/// 单个任务的状态快照（tasks/<task-id>/task.json）
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskSnapshot {
+    pub task_id: TaskId,
+    pub title: String,
+    pub status: TaskStatus,
+    pub attempt: u32,
+    pub max_attempts: u32,
+    pub branch: Option<String>,
+    pub worktree: Option<String>,
+    pub base_commit: Option<String>,
+    pub run_base_commit: Option<String>,
+    #[serde(default)]
+    pub worktree_removed: bool,
+    #[serde(default)]
+    pub commits: Vec<AttemptCommit>,
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub tokens_used: u64,
+    #[serde(default)]
+    pub turns_used: u32,
+    pub last_verification: Option<VerificationResult>,
+    pub error: Option<TaskFailure>,
+    pub updated_at: String,
 }
 
 /// 任务失败信息

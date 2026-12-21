@@ -81,6 +81,92 @@ pub struct Cli {
 pub enum Commands {
     /// 仅执行任务规划：调用 Planner 生成并校验任务 DAG 计划（不创建 worktree、不执行 Worker）
     Plan(PlanArgs),
+    /// M1.1：执行单 Worker 集群运行（Planner → worktree 隔离 Worker → 快照提交 → 报告/补丁）
+    Run(RunArgs),
+}
+
+/// `qihive run` 参数（M1.1 仅支持 `--agents 1` 顺序执行）
+#[derive(Debug, Clone, Args)]
+pub struct RunArgs {
+    /// 模型服务协议（未指定时沿用顶层参数 / 环境变量 / 配置文件）
+    #[arg(long, value_enum, value_name = "PROVIDER")]
+    pub provider: Option<ProviderKind>,
+
+    /// 模型名称
+    #[arg(long, value_name = "MODEL")]
+    pub model: Option<String>,
+
+    /// 服务根地址
+    #[arg(long, value_name = "URL")]
+    pub base_url: Option<String>,
+
+    /// API Key
+    #[arg(long, value_name = "KEY")]
+    pub api_key: Option<String>,
+
+    /// 工作目录（须为有提交的 git 仓库，默认当前目录）
+    #[arg(long, value_name = "DIR")]
+    pub cwd: Option<PathBuf>,
+
+    /// Worker 并发上限（M1.1 仅支持 1，多 Worker 并发将在 M1.2 实现）
+    #[arg(long, default_value_t = 1, value_name = "N")]
+    pub agents: u32,
+
+    /// 计划最多包含的任务数（1～32）
+    #[arg(long, default_value_t = 12, value_name = "N")]
+    pub max_tasks: usize,
+
+    /// 直接使用本地计划 JSON（跳过 LLM 规划，严格校验且不回退）
+    #[arg(long, value_name = "PATH")]
+    pub plan_file: Option<PathBuf>,
+
+    /// Planner 两次尝试仍未通过校验时的策略
+    #[arg(long, value_enum, default_value_t = PlannerFallback::SingleTask, value_name = "MODE")]
+    pub planner_fallback: PlannerFallback,
+
+    /// 允许 Planner 提出默认白名单之外的校验命令（仍拒绝高风险命令与 shell 控制符）
+    #[arg(long)]
+    pub allow_planner_commands: bool,
+
+    /// 额外允许的校验命令（可重复指定）
+    #[arg(long = "verify-command", value_name = "CMD")]
+    pub verify_commands: Vec<String>,
+
+    /// 给 Planner 的补充约束
+    #[arg(long, value_name = "TEXT")]
+    pub plan_hint: Option<String>,
+
+    /// 每任务最大尝试次数（1～4；M1.1 仅执行首次尝试，记录到 RunMeta）
+    #[arg(long, default_value_t = 3, value_name = "N")]
+    pub max_attempts: u32,
+
+    /// 每次 Worker 回合最大模型调用轮数（未指定时沿用配置链默认值）
+    #[arg(long, value_name = "N")]
+    pub max_turns: Option<u32>,
+
+    /// 每个 Worker 会话 token 预算（未指定时沿用配置链默认值）
+    #[arg(long, value_name = "TOKENS")]
+    pub max_tokens: Option<u64>,
+
+    /// 单次模型回复最大输出 token
+    #[arg(long, value_name = "TOKENS")]
+    pub max_output_tokens: Option<u32>,
+
+    /// 保留全部任务 worktree（默认成功后清理，失败/取消任务保留）
+    #[arg(long)]
+    pub keep_worktrees: bool,
+
+    /// 非交互输出最终报告（M1.1 默认即非交互；保留参数以兼容后续 TUI 默认）
+    #[arg(long)]
+    pub print: bool,
+
+    /// 以 JSON 输出 RunSummary（stdout 仅输出 JSON）
+    #[arg(long)]
+    pub json: bool,
+
+    /// 任务描述（未使用 --plan-file 时必填）
+    #[arg(value_name = "PROMPT")]
+    pub prompt: Vec<String>,
 }
 
 /// `qihive plan` 参数

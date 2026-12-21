@@ -1,0 +1,502 @@
+//! `qihive run` 子命令（M1.1）：单 Worker 集群运行闭环。
+//!
+//! 流程：解析配置 → 收集仓库上下文 → Planner 生成/校验计划（原始输出落盘与修复/回退事件）
+//! → 创建 RunStore 与事件总线 → `DagScheduler` 顺序执行各任务（独立 worktree、快照提交、
+//! diff-only 校验记录、补丁导出、清理策略）→ 输出 RunSummary。
+
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
+
+use tokio_util::sync::CancellationToken;
+
+use crate::cli::{Cli, RunArgs};
+use crate::cluster::{
+    build_run_summary, collect_plan_input, ensure_no_persist_error, load_and_validate_plan_file,
+    render_report_markdown, shared_bus, BusPlannerObserver, ClusterEvent, ClusterEventBus,
+    DagScheduler, GitWorktreeManager, LlmPlanner, Plan, PlanInput, PlanInputOptions, PlanMetadata,
+    PlanValidationOptions, Planner, PlannerOptions, RunMeta, RunSnapshot, RunStatus, RunStore,
+    RunSummary, SharedRunStore, VerifyCommandPolicy, WorkerEngine, WorktreeManager,
+    MAX_TASKS_LIMIT,
+};
+use crate::config::{
+    config_file_path, load_file_config, missing_api_key_message, process_env_map, resolve_config,
+    AppConfig,
+};
+use crate::error::{AppError, AppResult};
+use crate::provider::{build_http_client, create_provider};
+use crate::tools::ToolRegistry;
+use crate::util::{format_utc, make_run_id, now_unix};
+
+/// 执行 `qihive run`，返回进程退出码（0 全成功、1 失败、2 部分成功、3 取消、4 计划校验失败）
+pub async fn run_run_command(args: &RunArgs, root: &Cli, home: &Path) -> AppResult<i32> {
+    validate_run_cli(args)?;
+    let started_at = Instant::now();
+    let (config, policy, current_dir) = load_run_settings(args, root, home)?;
+    let (preloaded_plan, plan_input) =
+        match prepare_plan_input(args, &config, &policy, &current_dir).await {
+            Ok(value) => value,
+            Err(AppError::PlanInvalid(message)) => {
+                eprintln!("{message}");
+                return Ok(4);
+            }
+            Err(err) => return Err(err),
+        };
+    let provider = build_worker_provider(&config)?;
+    let run_meta = build_run_meta(args, &config, &plan_input);
+    let store = Arc::new(Mutex::new(RunStore::create(
+        home,
+        &RunSnapshot::new(run_meta.clone()),
+    )?));
+    let bus = shared_bus(store.clone());
+    emit_run_started(&bus, &run_meta)?;
+
+    let plan = match acquire_plan(
+        preloaded_plan,
+        args,
+        &plan_input,
+        provider.clone(),
+        &store,
+        &bus,
+    )
+    .await
+    {
+        Ok(plan) => plan,
+        Err(err) => return handle_plan_failure(err, &run_meta, &store, &bus, started_at),
+    };
+    execute_run_and_finalize(
+        args, home, &config, provider, run_meta, plan, store, bus, started_at,
+    )
+    .await
+}
+
+type RunSettings = (AppConfig, VerifyCommandPolicy, std::path::PathBuf);
+
+fn load_run_settings(args: &RunArgs, root: &Cli, home: &Path) -> AppResult<RunSettings> {
+    let merged = merge_run_cli(root, args);
+    let current_dir = std::env::current_dir()
+        .map_err(|err| AppError::msg(format!("无法获取当前工作目录：{err}")))?;
+    let file_config = load_file_config(&config_file_path(home))?;
+    let env_map = process_env_map();
+    let env_reader = |key: &str| env_map.get(key).cloned();
+    let config = resolve_config(&merged, &env_reader, &file_config, &current_dir, home)?;
+    Ok((config, build_run_policy(args), current_dir))
+}
+
+fn build_worker_provider(config: &AppConfig) -> AppResult<Arc<dyn crate::provider::Provider>> {
+    let api_key = config
+        .api_key
+        .clone()
+        .filter(|key| !key.trim().is_empty())
+        .ok_or_else(|| AppError::msg(missing_api_key_message(config.provider)))?;
+    let client = build_http_client().map_err(AppError::msg)?;
+    Ok(create_provider(
+        client,
+        config.provider,
+        &config.base_url,
+        &api_key,
+        &config.model,
+    ))
+}
+
+fn emit_run_started(bus: &Arc<ClusterEventBus>, run_meta: &RunMeta) -> AppResult<()> {
+    bus.emit(ClusterEvent::RunStarted {
+        run_id: run_meta.run_id.clone(),
+        goal: run_meta.goal.clone(),
+        repo_root: run_meta.repo_root.clone(),
+        base_commit: run_meta.base_commit.clone(),
+        agents: run_meta.agents,
+        budget_total_tokens: 0,
+    })?;
+    Ok(())
+}
+
+fn handle_plan_failure(
+    err: AppError,
+    run_meta: &RunMeta,
+    store: &SharedRunStore,
+    bus: &Arc<ClusterEventBus>,
+    started_at: Instant,
+) -> AppResult<i32> {
+    let duration_ms = started_at.elapsed().as_millis() as u64;
+    let is_invalid = matches!(err, AppError::PlanInvalid(_));
+    let (code, message) = match &err {
+        AppError::PlanInvalid(message) => ("plan_invalid", message.clone()),
+        other => ("planner_error", other.to_string()),
+    };
+    let _ = finalize_failed_run(
+        run_meta,
+        store,
+        bus,
+        None,
+        RunStatus::Failed,
+        code,
+        &message,
+        duration_ms,
+    );
+    if is_invalid {
+        eprintln!("{message}");
+        Ok(4)
+    } else {
+        Err(err)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_run_and_finalize(
+    args: &RunArgs,
+    home: &Path,
+    config: &AppConfig,
+    provider: Arc<dyn crate::provider::Provider>,
+    run_meta: RunMeta,
+    plan: Plan,
+    store: SharedRunStore,
+    bus: Arc<ClusterEventBus>,
+    started_at: Instant,
+) -> AppResult<i32> {
+    let worker = WorkerEngine::new(
+        provider,
+        Arc::new(ToolRegistry::coding_default()),
+        home.to_path_buf(),
+        config.provider.label(),
+        config.model.clone(),
+        config.system_prompt.clone(),
+        config.max_turns,
+        config.max_tokens,
+        config.max_output_tokens,
+    );
+    let worktrees: Arc<dyn WorktreeManager> = Arc::new(GitWorktreeManager::new(home));
+    let scheduler = DagScheduler::new(
+        worker,
+        worktrees,
+        store.clone(),
+        bus.clone(),
+        args.keep_worktrees,
+    );
+    let cancel = CancellationToken::new();
+    let signal_token = cancel.clone();
+    let signal_task = tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            signal_token.cancel();
+        }
+    });
+    let plan_for_failure = plan.clone();
+    let result = scheduler.run(run_meta.clone(), plan, cancel).await;
+    signal_task.abort();
+    match result {
+        Ok(summary) => {
+            print_run_output(&summary, args.json)?;
+            Ok(exit_code_for_status(summary.status))
+        }
+        Err(err) => {
+            let duration_ms = started_at.elapsed().as_millis() as u64;
+            let _ = finalize_failed_run(
+                &run_meta,
+                &store,
+                &bus,
+                Some(&plan_for_failure),
+                RunStatus::Failed,
+                "run_failed",
+                &err.to_string(),
+                duration_ms,
+            );
+            Err(err)
+        }
+    }
+}
+
+fn validate_run_cli(args: &RunArgs) -> AppResult<()> {
+    if args.agents != 1 {
+        return Err(AppError::msg(format!(
+            "M1.1 仅支持 --agents 1（当前为 {}）；多 Worker 并发将在 M1.2 实现。",
+            args.agents
+        )));
+    }
+    if args.max_tasks == 0 || args.max_tasks > MAX_TASKS_LIMIT {
+        return Err(AppError::msg(format!(
+            "--max-tasks 必须在 1～{MAX_TASKS_LIMIT} 之间，当前为 {}",
+            args.max_tasks
+        )));
+    }
+    if args.max_attempts == 0 || args.max_attempts > 4 {
+        return Err(AppError::msg(format!(
+            "--max-attempts 必须在 1～4 之间，当前为 {}",
+            args.max_attempts
+        )));
+    }
+    Ok(())
+}
+
+fn merge_run_cli(root: &Cli, args: &RunArgs) -> Cli {
+    let mut merged = root.clone();
+    merged.provider = args.provider.or(root.provider);
+    merged.model = args.model.clone().or_else(|| root.model.clone());
+    merged.base_url = args.base_url.clone().or_else(|| root.base_url.clone());
+    merged.api_key = args.api_key.clone().or_else(|| root.api_key.clone());
+    merged.cwd = args.cwd.clone().or_else(|| root.cwd.clone());
+    merged.max_turns = args.max_turns.or(root.max_turns);
+    merged.max_tokens = args.max_tokens.or(root.max_tokens);
+    merged.max_output_tokens = args.max_output_tokens.or(root.max_output_tokens);
+    merged.prompt = args.prompt.clone();
+    merged.resume = None;
+    merged.print = false;
+    merged.list_sessions = false;
+    merged.command = None;
+    merged
+}
+
+fn build_run_policy(args: &RunArgs) -> VerifyCommandPolicy {
+    VerifyCommandPolicy {
+        allow_planner_commands: args.allow_planner_commands,
+        extra_allowed_commands: args.verify_commands.clone(),
+        detected_commands: Vec::new(),
+    }
+}
+
+async fn prepare_plan_input(
+    args: &RunArgs,
+    config: &AppConfig,
+    policy: &VerifyCommandPolicy,
+    current_dir: &Path,
+) -> AppResult<(Option<Plan>, PlanInput)> {
+    let input_options = PlanInputOptions {
+        agents: args.agents,
+        max_tasks: args.max_tasks,
+        max_attempts: args.max_attempts,
+        verify_policy: policy.clone(),
+        plan_hint: args.plan_hint.clone(),
+    };
+    if let Some(plan_file) = &args.plan_file {
+        let path = if plan_file.is_absolute() {
+            plan_file.clone()
+        } else {
+            current_dir.join(plan_file)
+        };
+        let options = PlanValidationOptions::new("plan_file", args.max_tasks, policy.clone());
+        let plan = load_and_validate_plan_file(&path, &options)?;
+        let input = collect_plan_input(&config.cwd, &plan.goal, input_options)?;
+        return Ok((Some(plan), input));
+    }
+    let goal = args.prompt.join(" ");
+    let goal = goal.trim();
+    if goal.is_empty() {
+        return Err(AppError::msg(
+            "请提供要运行的任务描述，例如：qihive run \"实现登录功能\" --agents 1",
+        ));
+    }
+    let input = collect_plan_input(&config.cwd, goal, input_options)?;
+    Ok((None, input))
+}
+
+async fn acquire_plan(
+    preloaded: Option<Plan>,
+    args: &RunArgs,
+    plan_input: &PlanInput,
+    provider: Arc<dyn crate::provider::Provider>,
+    store: &SharedRunStore,
+    bus: &Arc<ClusterEventBus>,
+) -> AppResult<Plan> {
+    if let Some(plan) = preloaded {
+        bus.emit(ClusterEvent::PlanStarted {
+            planner: "plan_file".to_string(),
+        })?;
+        save_plan(store, &plan)?;
+        bus.emit(ClusterEvent::PlanCreated { plan: plan.clone() })?;
+        return Ok(plan);
+    }
+    let observer = Arc::new(BusPlannerObserver::new(store.clone(), bus.clone()));
+    let planner = LlmPlanner::new(
+        provider,
+        PlannerOptions {
+            fallback: args.planner_fallback,
+            ..PlannerOptions::default()
+        },
+    )
+    .with_observer(observer);
+    bus.emit(ClusterEvent::PlanStarted {
+        planner: "llm".to_string(),
+    })?;
+    let plan = planner.plan(plan_input).await?;
+    ensure_no_persist_error(bus)?;
+    save_plan(store, &plan)?;
+    bus.emit(ClusterEvent::PlanCreated { plan: plan.clone() })?;
+    Ok(plan)
+}
+
+fn save_plan(store: &SharedRunStore, plan: &Plan) -> AppResult<()> {
+    let guard = lock_store(store);
+    guard.save_plan(plan)
+}
+
+fn build_run_meta(args: &RunArgs, config: &AppConfig, input: &PlanInput) -> RunMeta {
+    let now = format_utc(now_unix());
+    let repo_root = input
+        .repo_root
+        .as_ref()
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|| config.cwd.to_string_lossy().into_owned());
+    RunMeta {
+        run_id: make_run_id(),
+        goal: input.goal.clone(),
+        repo_root,
+        base_commit: input.base_commit.clone(),
+        current_branch: input.current_branch.clone(),
+        working_tree_dirty: input.working_tree_dirty,
+        provider: config.provider.label().to_string(),
+        model: config.model.clone(),
+        agents: args.agents,
+        max_attempts: args.max_attempts,
+        created_at: now.clone(),
+        updated_at: now,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_failed_run(
+    run: &RunMeta,
+    store: &SharedRunStore,
+    bus: &ClusterEventBus,
+    plan: Option<&Plan>,
+    status: RunStatus,
+    code: &str,
+    message: &str,
+    duration_ms: u64,
+) -> AppResult<RunSummary> {
+    let _ = bus.emit_best_effort(ClusterEvent::Error {
+        scope: "run".to_string(),
+        code: code.to_string(),
+        message: message.to_string(),
+        fatal: true,
+    });
+    let fallback_plan;
+    let plan_ref = match plan {
+        Some(plan) => plan,
+        None => {
+            fallback_plan = Plan {
+                goal: run.goal.clone(),
+                tasks: Vec::new(),
+                notes: "未生成计划".to_string(),
+                metadata: PlanMetadata {
+                    planner: "none".to_string(),
+                    ..PlanMetadata::default()
+                },
+            };
+            &fallback_plan
+        }
+    };
+    let (report_path, patches_dir) = {
+        let guard = lock_store(store);
+        (
+            guard.report_path().to_string_lossy().into_owned(),
+            guard.patches_dir().to_string_lossy().into_owned(),
+        )
+    };
+    let summary = build_run_summary(
+        run,
+        plan_ref,
+        &[],
+        status,
+        duration_ms,
+        Some(report_path),
+        Some(patches_dir),
+    );
+    let report = render_report_markdown(run, plan_ref, &summary, &[]);
+    {
+        let guard = lock_store(store);
+        guard.write_report(&report)?;
+        guard.save_summary(&summary)?;
+        let mut meta = run.clone();
+        meta.updated_at = format_utc(now_unix());
+        guard.save_run(&RunSnapshot {
+            meta,
+            status,
+            total_tokens: 0,
+            total_turns: 0,
+        })?;
+    }
+    let _ = bus.emit_best_effort(ClusterEvent::RunFinished {
+        summary: summary.clone(),
+    });
+    Ok(summary)
+}
+
+fn print_run_output(summary: &RunSummary, json_output: bool) -> AppResult<()> {
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(summary)?);
+    } else {
+        print!("{}", format_run_output(summary));
+    }
+    Ok(())
+}
+
+fn format_run_output(summary: &RunSummary) -> String {
+    let mut output = String::new();
+    output.push_str(&format!(
+        "Run {} 结束：{}（{}）\n",
+        summary.run_id,
+        summary.status.label(),
+        status_code_text(summary.status)
+    ));
+    output.push_str(&format!("目标：{}\n", summary.goal));
+    output.push_str(&format!(
+        "任务数量：{}，耗时：{} ms，模型调用：{} 轮，用量：{} tokens\n",
+        summary.tasks.len(),
+        summary.duration_ms,
+        summary.total_turns,
+        summary.total_tokens
+    ));
+    output.push_str("\n任务结果：\n");
+    for task in &summary.tasks {
+        let commit = task
+            .commit_sha
+            .as_deref()
+            .map(|sha| sha.chars().take(8).collect::<String>())
+            .unwrap_or_else(|| "无改动".to_string());
+        output.push_str(&format!(
+            "- {} · {}：{}（尝试 {}，提交 {}，分支 {}，{} tokens）\n",
+            task.task_id,
+            task.title,
+            task.status.label(),
+            task.attempts,
+            commit,
+            task.branch.as_deref().unwrap_or("-"),
+            task.tokens_used
+        ));
+        if let Some(error) = &task.error {
+            output.push_str(&format!("    错误：{} - {}\n", error.code, error.message));
+        }
+    }
+    output.push_str("\n产物：\n");
+    if let Some(path) = &summary.report_path {
+        output.push_str(&format!("- 报告：{path}\n"));
+    }
+    if let Some(path) = &summary.patches_dir {
+        output.push_str(&format!("- 补丁目录：{path}\n"));
+    }
+    output.push_str("\n说明：M1.1 不自动合并到用户分支；校验结果为 diff-only 简化记录（degraded），独立 Verifier 与返工将在 M1.3 实现。\n");
+    output
+}
+
+fn status_code_text(status: RunStatus) -> &'static str {
+    match status {
+        RunStatus::Completed => "退出码 0",
+        RunStatus::PartiallyCompleted => "退出码 2",
+        RunStatus::Cancelled | RunStatus::BudgetExhausted => "退出码 3",
+        RunStatus::Failed | RunStatus::Running => "退出码 1",
+    }
+}
+
+fn exit_code_for_status(status: RunStatus) -> i32 {
+    match status {
+        RunStatus::Completed => 0,
+        RunStatus::PartiallyCompleted => 2,
+        RunStatus::Cancelled | RunStatus::BudgetExhausted => 3,
+        RunStatus::Failed | RunStatus::Running => 1,
+    }
+}
+
+fn lock_store(store: &SharedRunStore) -> MutexGuard<'_, RunStore> {
+    store
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}

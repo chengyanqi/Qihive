@@ -36,6 +36,10 @@ unicode-width = "0.2"
 async-trait = "0.1"
 # 便于定义清晰的领域错误
 thiserror = "2"
+# 跨平台文件锁（RunStore 防止同一 Run 被并发访问）
+fs2 = "0.4"
+# 计算 diff 的 SHA-256 摘要（VerificationResult / SnapshotInfo）
+sha2 = "0.10"
 
 [dev-dependencies]
 tempfile = "3"

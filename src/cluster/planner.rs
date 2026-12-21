@@ -549,6 +549,18 @@ pub trait Planner: Send + Sync {
     async fn plan(&self, input: &PlanInput) -> AppResult<Plan>;
 }
 
+/// Planner 观察者（M1.1 起用于原始输出落盘与发布修复/回退事件）
+pub trait PlannerObserver: Send + Sync {
+    /// 每次规划尝试得到的原始输出（工具参数 JSON 或文本模式原始文本）
+    fn on_raw_attempt(&self, _attempt: usize, _raw_output: &str) {}
+
+    /// 某次尝试校验失败、即将进入修复重试（`failed_attempt` 为失败的那次尝试序号）
+    fn on_repair_attempt(&self, _failed_attempt: usize, _errors: &[PlanError]) {}
+
+    /// 规划重试耗尽后降级为单任务计划
+    fn on_fallback(&self, _reason: &str, _plan: &Plan) {}
+}
+
 // ---------------------------------------------------------------------------
 // 结构化输出 Schema 与提示词
 // ---------------------------------------------------------------------------
@@ -1904,12 +1916,23 @@ impl Planner for PlanFilePlanner {
 pub struct LlmPlanner {
     provider: Arc<dyn Provider>,
     options: PlannerOptions,
+    observer: Option<Arc<dyn PlannerObserver>>,
 }
 
 impl LlmPlanner {
     /// 创建 LLM Planner
     pub fn new(provider: Arc<dyn Provider>, options: PlannerOptions) -> Self {
-        Self { provider, options }
+        Self {
+            provider,
+            options,
+            observer: None,
+        }
+    }
+
+    /// 挂载观察者：每次原始输出会触发 `on_raw_attempt`，修复/回退触发对应事件回调
+    pub fn with_observer(mut self, observer: Arc<dyn PlannerObserver>) -> Self {
+        self.observer = Some(observer);
+        self
     }
 
     /// 当前选项
@@ -1948,6 +1971,9 @@ impl LlmPlanner {
                 .await?;
             let (raw_output, validation_result) =
                 evaluate_reply(&reply, text_mode, &validation_options);
+            if let Some(observer) = &self.observer {
+                observer.on_raw_attempt(attempt, &raw_output);
+            }
             match validation_result {
                 Ok(validated) => {
                     let mut plan = validated.plan;
@@ -1964,6 +1990,11 @@ impl LlmPlanner {
                     return Ok(plan);
                 }
                 Err(errors) => {
+                    if attempt < max_attempts {
+                        if let Some(observer) = &self.observer {
+                            observer.on_repair_attempt(attempt, &errors);
+                        }
+                    }
                     last_errors = errors;
                     last_output = raw_output;
                 }
@@ -2043,12 +2074,18 @@ impl LlmPlanner {
                 }
                 Err(AppError::PlanInvalid(message))
             }
-            PlannerFallback::SingleTask => Ok(build_single_task_fallback(
-                input,
-                attempts,
-                last_errors,
-                tool_choice_note,
-            )),
+            PlannerFallback::SingleTask => {
+                let plan =
+                    build_single_task_fallback(input, attempts, last_errors, tool_choice_note);
+                if let Some(observer) = &self.observer {
+                    let reason = format!(
+                        "Planner 经过 {attempts} 次尝试仍未产出合法计划，已降级为单任务（最后错误：{}）",
+                        summarize_plan_errors(last_errors)
+                    );
+                    observer.on_fallback(&reason, &plan);
+                }
+                Ok(plan)
+            }
         }
     }
 }
@@ -2153,6 +2190,15 @@ fn evaluate_reply(
     }
 }
 
+fn summarize_plan_errors(errors: &[PlanError]) -> String {
+    errors
+        .iter()
+        .take(3)
+        .map(|error| format!("{}：{}", error.path, error.message))
+        .collect::<Vec<_>>()
+        .join("；")
+}
+
 fn build_single_task_fallback(
     input: &PlanInput,
     attempts: usize,
@@ -2176,12 +2222,7 @@ fn build_single_task_fallback(
         .take(MAX_VERIFY_COMMANDS)
         .cloned()
         .collect();
-    let error_summary = last_errors
-        .iter()
-        .take(3)
-        .map(|error| format!("{}：{}", error.path, error.message))
-        .collect::<Vec<_>>()
-        .join("；");
+    let error_summary = summarize_plan_errors(last_errors);
     let mut warnings = Vec::new();
     if let Some(note) = tool_choice_note {
         warnings.push(note.to_string());
