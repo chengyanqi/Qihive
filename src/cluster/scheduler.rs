@@ -20,11 +20,14 @@ use super::budget::{BudgetLedger, PAUSE_DISPATCH_RATIO};
 use super::dag::{scopes_overlap, Dag, DagError};
 use super::event::ClusterEventBus;
 use super::model::{
-    AttemptCommit, CheckResult, ClusterEvent, Plan, RunMeta, RunSnapshot, RunStatus, RunSummary,
-    Task, TaskFailure, TaskId, TaskSnapshot, TaskStatus, Verdict, VerificationResult, WorkerRole,
+    AttemptCommit, ClusterEvent, Plan, RunMeta, RunSnapshot, RunStatus, RunSummary, Task,
+    TaskFailure, TaskId, TaskSnapshot, TaskStatus, Verdict, VerificationResult, WorkerRole,
     WorkerSpec,
 };
 use super::store::{RunStore, SharedRunStore};
+use super::verifier::{
+    CompositeVerifier, VerificationContext, Verifier, VerifyMode, VerifySettings,
+};
 use super::worker::{build_worker_prompt, WorkerEngine, WorkerExecution};
 use super::worktree::{
     CleanupPolicy, DependencyBase, SnapshotInfo, WorktreeLease, WorktreeManager,
@@ -291,11 +294,13 @@ impl RunStopReason {
     }
 }
 
+#[derive(Clone)]
 struct RunningAttempt {
     task: Task,
     lease: WorktreeLease,
     worker_id: String,
     attempt: u32,
+    outcome: Option<AgentOutcome>,
 }
 
 enum TaskAttemptResult {
@@ -310,6 +315,10 @@ enum TaskAttemptResult {
     TimedOut {
         task_id: TaskId,
     },
+    Verified {
+        task_id: TaskId,
+        result: AppResult<VerificationResult>,
+    },
 }
 
 struct RunState {
@@ -318,6 +327,8 @@ struct RunState {
     leases: BTreeMap<TaskId, WorktreeLease>,
     running: BTreeMap<TaskId, RunningAttempt>,
     last_failures: BTreeMap<TaskId, String>,
+    rework_feedback: BTreeMap<TaskId, VerificationResult>,
+    verification_errors: BTreeMap<TaskId, u32>,
     started_at: Instant,
     stop_reason: Option<RunStopReason>,
     next_worker_seq: u64,
@@ -325,10 +336,12 @@ struct RunState {
     warned_scope_pairs: BTreeSet<(TaskId, TaskId)>,
 }
 
-/// M1.2 并发调度器。
+/// M1.3 并发调度器。
 ///
 /// - 按 `--agents N` 并发执行就绪任务（最多 N 个在途 Worker），依赖任务严格等待上游 `Completed`；
 /// - 无依赖但 `write_scope` 重叠的任务串行调度；
+/// - Worker 完成后异步执行独立 Verifier（命令 / 只读 LLM / Composite），校验失败在同一
+///   worktree、分支与会话内携带 feedback 自动返工，最多 `max_attempts` 次；
 /// - 失败重试（同一 worktree/分支/会话，最多 `max_attempts` 次），下游在最终失败后 `Skipped`；
 /// - 预算账本实时记账：70%/90% 告警、90% 暂停派发、100% 协作取消；
 /// - Run 墙钟超时取消全部任务，单任务墙钟超时按 `worker_limit` 失败并重试；
@@ -340,10 +353,12 @@ pub struct DagScheduler {
     bus: Arc<ClusterEventBus>,
     ledger: Arc<BudgetLedger>,
     keep_worktrees: bool,
+    verifier: Arc<dyn Verifier>,
+    verify_settings: VerifySettings,
 }
 
 impl DagScheduler {
-    /// 创建调度器
+    /// 创建调度器（默认启用 CompositeVerifier 的 auto 模式；CLI 可通过 builder 注入 LLM Verifier）
     pub fn new(
         worker: WorkerEngine,
         worktrees: Arc<dyn WorktreeManager>,
@@ -359,7 +374,21 @@ impl DagScheduler {
             bus,
             ledger,
             keep_worktrees,
+            verifier: Arc::new(CompositeVerifier::new(VerifyMode::Auto)),
+            verify_settings: VerifySettings::default(),
         }
+    }
+
+    /// 注入独立 Verifier（Command / LLM / Composite）
+    pub fn with_verifier(mut self, verifier: Arc<dyn Verifier>) -> Self {
+        self.verifier = verifier;
+        self
+    }
+
+    /// 设置校验运行级配置（自动探测命令、CLI 追加命令、Verifier token 预算）
+    pub fn with_verify_settings(mut self, settings: VerifySettings) -> Self {
+        self.verify_settings = settings;
+        self
     }
 
     /// 执行一个已校验的计划，支持多 Worker 并发、预算控制与失败重试。
@@ -383,6 +412,8 @@ impl DagScheduler {
             leases: BTreeMap::new(),
             running: BTreeMap::new(),
             last_failures: BTreeMap::new(),
+            rework_feedback: BTreeMap::new(),
+            verification_errors: BTreeMap::new(),
             started_at: Instant::now(),
             stop_reason: None,
             next_worker_seq: 1,
@@ -431,7 +462,13 @@ impl DagScheduler {
             let joined = self.wait_next_completion(&mut join_set, cancel_grace).await;
             match joined {
                 Some(Ok(result)) => {
-                    self.handle_attempt_result(&run, &plan, &mut state, result, &run_cancel)?;
+                    self.handle_attempt_result(
+                        &run,
+                        &mut state,
+                        result,
+                        &mut join_set,
+                        &run_cancel,
+                    )?;
                 }
                 Some(Err(join_error)) => {
                     let message = format!("Worker 任务异常结束：{join_error}");
@@ -722,7 +759,18 @@ impl DagScheduler {
             snapshot.updated_at = now_iso();
             self.save_task(snapshot)?;
         }
-        let reason = (from == TaskStatus::Reworking).then(|| "retrying_after_failure".to_string());
+        let rework_feedback = if from == TaskStatus::Reworking {
+            state.rework_feedback.remove(&task_id)
+        } else {
+            None
+        };
+        let reason = (from == TaskStatus::Reworking).then(|| {
+            if rework_feedback.is_some() {
+                "rework_after_verification".to_string()
+            } else {
+                "retrying_after_failure".to_string()
+            }
+        });
         self.bus.emit(ClusterEvent::TaskStatusChanged {
             task_id: task_id.clone(),
             from,
@@ -743,6 +791,7 @@ impl DagScheduler {
             attempt,
             existing_session,
             previous_failure.as_deref(),
+            rework_feedback.as_ref(),
         );
         let worker_id = format!("w{}", state.next_worker_seq);
         state.next_worker_seq = state.next_worker_seq.saturating_add(1);
@@ -762,6 +811,7 @@ impl DagScheduler {
                 lease,
                 worker_id,
                 attempt,
+                outcome: None,
             },
         );
         join_set.spawn(async move {
@@ -836,22 +886,33 @@ impl DagScheduler {
     fn handle_attempt_result(
         &self,
         run: &RunMeta,
-        plan: &Plan,
         state: &mut RunState,
         result: TaskAttemptResult,
+        join_set: &mut JoinSet<TaskAttemptResult>,
         run_cancel: &CancellationToken,
     ) -> AppResult<()> {
+        if let TaskAttemptResult::Verified {
+            task_id, result, ..
+        } = result
+        {
+            let Some(active) = state.running.remove(&task_id) else {
+                return Ok(());
+            };
+            return self
+                .handle_verification_result(run, state, active, result, join_set, run_cancel);
+        }
         let task_id = match &result {
             TaskAttemptResult::Finished { task_id, .. }
             | TaskAttemptResult::EngineError { task_id, .. }
             | TaskAttemptResult::TimedOut { task_id } => task_id.clone(),
+            TaskAttemptResult::Verified { .. } => unreachable!("已在上面处理"),
         };
         let Some(active) = state.running.remove(&task_id) else {
             return Ok(());
         };
         match result {
             TaskAttemptResult::Finished { execution, .. } => {
-                self.handle_finished_attempt(run, plan, state, active, execution, run_cancel)
+                self.handle_finished_attempt(run, state, active, execution, join_set, run_cancel)
             }
             TaskAttemptResult::EngineError { message, .. } => {
                 self.sync_task_tokens(state, &active.task.id)?;
@@ -885,16 +946,18 @@ impl DagScheduler {
                     run_cancel,
                 )
             }
+            TaskAttemptResult::Verified { .. } => unreachable!("已在上面处理"),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_finished_attempt(
         &self,
         run: &RunMeta,
-        plan: &Plan,
         state: &mut RunState,
         active: RunningAttempt,
         execution: WorkerExecution,
+        join_set: &mut JoinSet<TaskAttemptResult>,
         run_cancel: &CancellationToken,
     ) -> AppResult<()> {
         let task_id = active.task.id.clone();
@@ -929,7 +992,9 @@ impl DagScheduler {
             );
         }
         match execution.outcome.reason {
-            FinishReason::Completed => self.handle_success_attempt(state, active, execution),
+            FinishReason::Completed => {
+                self.handle_success_attempt(run, state, active, execution, join_set, run_cancel)
+            }
             FinishReason::Cancelled => self.handle_failed_attempt(
                 state,
                 active,
@@ -955,7 +1020,6 @@ impl DagScheduler {
                     "worker_limit"
                 };
                 let retryable = !auth && !self.ledger.is_task_exhausted(&task_id);
-                let _ = (run, plan);
                 self.handle_failed_attempt(
                     state,
                     active,
@@ -972,9 +1036,12 @@ impl DagScheduler {
 
     fn handle_success_attempt(
         &self,
+        run: &RunMeta,
         state: &mut RunState,
         active: RunningAttempt,
         execution: WorkerExecution,
+        join_set: &mut JoinSet<TaskAttemptResult>,
+        run_cancel: &CancellationToken,
     ) -> AppResult<()> {
         let task = active.task.clone();
         let task_id = task.id.clone();
@@ -1003,9 +1070,10 @@ impl DagScheduler {
         self.update_commit_record(state, &task_id, active.attempt, Some(&snapshot_info))?;
         self.export_patch_artifact(&active.lease, &task_id)?;
         self.sync_task_tokens(state, &task_id)?;
+        let outcome_for_verify = execution.outcome.clone();
         self.bus.emit(ClusterEvent::WorkerFinished {
             task_id: task_id.clone(),
-            worker_id: active.worker_id,
+            worker_id: active.worker_id.clone(),
             attempt: active.attempt,
             outcome: execution.outcome,
             commit_sha: snapshot_info.commit_sha.clone(),
@@ -1026,25 +1094,245 @@ impl DagScheduler {
             active.attempt,
             Some("worker_completed"),
         )?;
-        self.run_minimal_verification(&task, state, &snapshot_info, active.attempt)?;
-        let from_verify = state
-            .schedule
-            .status(&task_id)
-            .unwrap_or(TaskStatus::Verifying);
-        let newly_ready = state
-            .schedule
-            .complete_task(&task_id)
-            .map_err(schedule_error)?;
-        self.record_status_change(
-            state,
-            &task_id,
-            from_verify,
-            TaskStatus::Completed,
-            active.attempt,
-            Some("completed"),
-        )?;
-        self.mark_ready_tasks(state, &newly_ready)?;
+        let mut active_for_verify = active;
+        active_for_verify.outcome = Some(outcome_for_verify);
+        state.verification_errors.remove(&task_id);
+        state
+            .running
+            .insert(task_id.clone(), active_for_verify.clone());
+        self.spawn_verification(run, state, active_for_verify, join_set, run_cancel)
+    }
+
+    fn spawn_verification(
+        &self,
+        run: &RunMeta,
+        state: &mut RunState,
+        active: RunningAttempt,
+        join_set: &mut JoinSet<TaskAttemptResult>,
+        run_cancel: &CancellationToken,
+    ) -> AppResult<()> {
+        let task_id = active.task.id.clone();
+        let diff = match self.worktrees.diff(&active.lease) {
+            Ok(diff) => diff,
+            Err(err) => {
+                let message = format!("计算校验 diff 失败：{err}");
+                self.emit_error(&format!("task:{task_id}"), err.code(), &message, false)?;
+                state.running.remove(&task_id);
+                self.fail_task_and_downstream(state, &task_id, err.code(), &message)?;
+                return Ok(());
+            }
+        };
+        let verifier = self.verifier.clone();
+        self.bus.emit(ClusterEvent::VerificationStarted {
+            task_id: task_id.clone(),
+            attempt: active.attempt,
+            verifier: verifier.label().to_string(),
+        })?;
+        let goal = run.goal.clone();
+        let task = active.task.clone();
+        let attempt = active.attempt;
+        let worktree = active.lease.path.clone();
+        let outcome = active.outcome.clone();
+        let budget = self.ledger.clone();
+        let bus = self.bus.clone();
+        let cancel = run_cancel.clone();
+        let settings = self.verify_settings.clone();
+        let changed_files = diff.files_changed;
+        let diff_text = diff.patch;
+        let base_commit = diff.base_commit;
+        let head_commit = diff.head_commit;
+        let diff_stat = diff.stat;
+        let diff_sha256 = diff.sha256;
+        join_set.spawn(async move {
+            let ctx = VerificationContext {
+                goal: &goal,
+                task: &task,
+                attempt,
+                worktree: &worktree,
+                base_commit: &base_commit,
+                head_commit: &head_commit,
+                diff_stat: &diff_stat,
+                diff_text: &diff_text,
+                diff_sha256: &diff_sha256,
+                changed_files: &changed_files,
+                worker_outcome: outcome.as_ref(),
+                budget,
+                bus: Some(bus),
+                cancel,
+                settings,
+                command_checks: Vec::new(),
+            };
+            let result = verifier.verify(&ctx).await;
+            TaskAttemptResult::Verified {
+                task_id: task_id.clone(),
+                result,
+            }
+        });
+        let _ = run;
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_verification_result(
+        &self,
+        run: &RunMeta,
+        state: &mut RunState,
+        active: RunningAttempt,
+        result: AppResult<VerificationResult>,
+        join_set: &mut JoinSet<TaskAttemptResult>,
+        run_cancel: &CancellationToken,
+    ) -> AppResult<()> {
+        let task_id = active.task.id.clone();
+        let verification = match result {
+            Ok(result) => result,
+            Err(err) => VerificationResult {
+                task_id: task_id.clone(),
+                attempt: active.attempt,
+                verifier: self.verifier.label().to_string(),
+                verdict: Verdict::Error,
+                passed: false,
+                score: None,
+                summary: format!("校验器执行失败：{err}"),
+                checks: Vec::new(),
+                issues: Vec::new(),
+                feedback: None,
+                degraded: false,
+                degraded_reason: None,
+                unverified: false,
+                commit_sha: None,
+                diff_sha256: None,
+                duration_ms: 0,
+            },
+        };
+        {
+            let guard = lock_store(&self.store);
+            guard.save_verification(&verification)?;
+        }
+        if let Some(snapshot) = state.snapshots.get_mut(&task_id) {
+            snapshot.last_verification = Some(verification.clone());
+            snapshot.updated_at = now_iso();
+            self.save_task(snapshot)?;
+        }
+        self.bus.emit(ClusterEvent::VerificationFinished {
+            task_id: task_id.clone(),
+            attempt: active.attempt,
+            result: verification.clone(),
+        })?;
+        self.sync_task_tokens(state, &task_id)?;
+        if run_cancel.is_cancelled() || self.ledger.is_run_exhausted() {
+            if self.ledger.is_run_exhausted() && !run_cancel.is_cancelled() {
+                run_cancel.cancel();
+            }
+            return Ok(());
+        }
+        if self.ledger.is_task_exhausted(&task_id) {
+            let message = format!(
+                "任务 token 预算耗尽（{}/{}）",
+                self.ledger.task_used(&task_id),
+                self.ledger.budget().max_tokens_per_task
+            );
+            return self.fail_task_and_downstream(state, &task_id, "worker_limit", &message);
+        }
+        match verification.verdict {
+            Verdict::Passed if verification.ok() => {
+                state.rework_feedback.remove(&task_id);
+                state.verification_errors.remove(&task_id);
+                let from = state
+                    .schedule
+                    .status(&task_id)
+                    .unwrap_or(TaskStatus::Verifying);
+                let newly_ready = state
+                    .schedule
+                    .complete_task(&task_id)
+                    .map_err(schedule_error)?;
+                self.record_status_change(
+                    state,
+                    &task_id,
+                    from,
+                    TaskStatus::Completed,
+                    active.attempt,
+                    Some("verification_passed"),
+                )?;
+                self.mark_ready_tasks(state, &newly_ready)?;
+                Ok(())
+            }
+            Verdict::Failed => {
+                let max_attempts = state
+                    .snapshots
+                    .get(&task_id)
+                    .map(|snapshot| snapshot.max_attempts)
+                    .unwrap_or(1)
+                    .max(1);
+                if active.attempt < max_attempts {
+                    let feedback = verification
+                        .feedback
+                        .clone()
+                        .unwrap_or_else(|| verification.summary.clone());
+                    state.last_failures.remove(&task_id);
+                    state.verification_errors.remove(&task_id);
+                    let from = state
+                        .schedule
+                        .status(&task_id)
+                        .unwrap_or(TaskStatus::Verifying);
+                    state
+                        .schedule
+                        .request_rework(&task_id)
+                        .map_err(schedule_error)?;
+                    state
+                        .rework_feedback
+                        .insert(task_id.clone(), verification.clone());
+                    self.record_status_change(
+                        state,
+                        &task_id,
+                        from,
+                        TaskStatus::Reworking,
+                        active.attempt,
+                        Some(&format!("verification_failed: {}", verification.summary)),
+                    )?;
+                    self.bus.emit(ClusterEvent::ReworkScheduled {
+                        task_id: task_id.clone(),
+                        next_attempt: active.attempt + 1,
+                        feedback,
+                    })?;
+                } else {
+                    let message = format!(
+                        "校验未通过且已耗尽 {} 次尝试：{}",
+                        active.attempt, verification.summary
+                    );
+                    self.fail_task_and_downstream(
+                        state,
+                        &task_id,
+                        "verification_failed",
+                        &message,
+                    )?;
+                }
+                Ok(())
+            }
+            Verdict::Error | Verdict::Passed => {
+                let retryable_error = verification.verdict == Verdict::Error;
+                let retries = state
+                    .verification_errors
+                    .get(&task_id)
+                    .copied()
+                    .unwrap_or(0);
+                if retryable_error && retries < 1 {
+                    state
+                        .verification_errors
+                        .insert(task_id.clone(), retries + 1);
+                    state.running.insert(task_id.clone(), active.clone());
+                    self.spawn_verification(run, state, active, join_set, run_cancel)
+                } else {
+                    state.verification_errors.remove(&task_id);
+                    let prefix = if retryable_error {
+                        "独立校验基础设施错误（已重试一次）"
+                    } else {
+                        "校验结果不一致（verdict=passed 但 passed=false）"
+                    };
+                    let message = format!("{prefix}：{}", verification.summary);
+                    self.fail_task_and_downstream(state, &task_id, "verification_error", &message)
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1164,36 +1452,6 @@ impl DagScheduler {
             }
             self.export_patch_artifact(&active.lease, task_id)?;
         }
-        Ok(())
-    }
-
-    fn run_minimal_verification(
-        &self,
-        task: &Task,
-        state: &mut RunState,
-        snapshot_info: &SnapshotInfo,
-        attempt: u32,
-    ) -> AppResult<()> {
-        self.bus.emit(ClusterEvent::VerificationStarted {
-            task_id: task.id.clone(),
-            attempt,
-            verifier: "m1.2-diff-only".to_string(),
-        })?;
-        let result = build_minimal_verification(task, attempt, snapshot_info);
-        {
-            let guard = lock_store(&self.store);
-            guard.save_verification(&result)?;
-        }
-        if let Some(snapshot) = state.snapshots.get_mut(&task.id) {
-            snapshot.last_verification = Some(result.clone());
-            snapshot.updated_at = now_iso();
-            self.save_task(snapshot)?;
-        }
-        self.bus.emit(ClusterEvent::VerificationFinished {
-            task_id: task.id.clone(),
-            attempt,
-            result,
-        })?;
         Ok(())
     }
 
@@ -1581,6 +1839,7 @@ fn collect_dependency_bases(
     dependencies
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_worker_spec(
     run: &RunMeta,
     task: &Task,
@@ -1588,6 +1847,7 @@ fn build_worker_spec(
     attempt: u32,
     session_id: Option<String>,
     previous_failure: Option<&str>,
+    rework_feedback: Option<&VerificationResult>,
 ) -> WorkerSpec {
     let mut spec = WorkerSpec {
         run_id: run.run_id.clone(),
@@ -1601,6 +1861,10 @@ fn build_worker_spec(
         attempt,
         session_id,
     };
+    if let Some(verification) = rework_feedback {
+        spec.prompt = build_rework_prompt(task, &spec, attempt, verification);
+        return spec;
+    }
     let mut prompt = build_worker_prompt(task, &spec);
     if attempt > 1 || previous_failure.is_some() {
         prompt.push_str("\n\n重试说明：");
@@ -1616,6 +1880,82 @@ fn build_worker_spec(
     }
     spec.prompt = prompt;
     spec
+}
+
+fn build_rework_prompt(
+    task: &Task,
+    spec: &WorkerSpec,
+    attempt: u32,
+    verification: &VerificationResult,
+) -> String {
+    let mut prompt = String::new();
+    prompt.push_str(
+        "你是 Qihive 集群中的 Worker。上一轮尝试的改动已提交，但独立校验未通过；请在同一 worktree、分支与会话中继续返工。\n\n",
+    );
+    prompt.push_str(&format!("任务 ID：{}\n标题：{}\n", task.id, task.title));
+    prompt.push_str(&format!(
+        "工作分支：{}\n工作目录：{}\n",
+        spec.branch,
+        spec.worktree.display()
+    ));
+    prompt.push_str("\n任务描述：\n");
+    prompt.push_str(task.description.trim());
+    prompt.push_str("\n\n验收标准：\n");
+    for criterion in &task.acceptance_criteria {
+        prompt.push_str(&format!("- {criterion}\n"));
+    }
+    prompt.push_str(&format!(
+        "\n这是第 {attempt} 次尝试。上一轮校验结论：{}（verifier={}）— {}\n",
+        verification.verdict_label(),
+        verification.verifier,
+        verification.summary
+    ));
+    let failed_checks: Vec<&crate::cluster::model::CheckResult> = verification
+        .checks
+        .iter()
+        .filter(|check| !check.passed)
+        .collect();
+    if !failed_checks.is_empty() {
+        prompt.push_str("\n未通过的校验项：\n");
+        for check in failed_checks {
+            let exit = check
+                .exit_code
+                .map(|code| code.to_string())
+                .unwrap_or_else(|| "无".to_string());
+            prompt.push_str(&format!(
+                "- `{}`（退出码 {exit}）：{}\n",
+                check.name,
+                check.output_excerpt.trim()
+            ));
+        }
+    }
+    if !verification.issues.is_empty() {
+        prompt.push_str("\n校验发现的问题：\n");
+        for issue in &verification.issues {
+            let location = match (&issue.file, issue.line) {
+                (Some(file), Some(line)) => format!("（{file}:{line}）"),
+                (Some(file), None) => format!("（{file}）"),
+                _ => String::new(),
+            };
+            prompt.push_str(&format!("- {location}{}", issue.message));
+            if let Some(suggestion) = &issue.suggestion {
+                prompt.push_str(&format!("；建议：{suggestion}"));
+            }
+            prompt.push('\n');
+        }
+    }
+    if let Some(feedback) = &verification.feedback {
+        prompt.push_str("\n返工反馈：\n");
+        prompt.push_str(feedback.trim());
+        prompt.push('\n');
+    }
+    prompt.push_str(
+        "\n返工要求：\n- 只修复反馈中的问题，不要重做已完成部分；\n- 修复后请确认相关校验命令可以通过；\n- 如认为反馈有误，请在最终答复中说明理由。\n",
+    );
+    prompt.push_str(
+        "说明：当前 worktree、分支与改动均已保留；请直接基于已有内容修改并完成本轮修复。",
+    );
+    prompt
 }
 
 fn synthetic_outcome(reason: FinishReason, message: &str) -> AgentOutcome {
@@ -1635,52 +1975,6 @@ fn is_auth_error(message: &str) -> bool {
         || lower.contains("http 403")
         || message.contains("鉴权失败")
         || message.contains("API Key")
-}
-
-fn build_minimal_verification(
-    task: &Task,
-    attempt: u32,
-    snapshot: &SnapshotInfo,
-) -> VerificationResult {
-    let summary = if snapshot.changed_files.is_empty() {
-        format!(
-            "Worker 已完成，无文件改动（diff: {}）；M1.2 仅记录 diff 摘要",
-            snapshot.diff_stat
-        )
-    } else {
-        format!(
-            "Worker 已完成，{} 个文件变更（{}）；M1.2 仅记录 diff 摘要，未执行独立校验",
-            snapshot.changed_files.len(),
-            snapshot.diff_stat
-        )
-    };
-    VerificationResult {
-        task_id: task.id.clone(),
-        attempt,
-        verifier: "m1.2-diff-only".to_string(),
-        verdict: Verdict::Passed,
-        passed: true,
-        score: None,
-        summary,
-        checks: vec![CheckResult {
-            name: "diff_summary".to_string(),
-            passed: true,
-            exit_code: None,
-            duration_ms: 0,
-            output_excerpt: snapshot.diff_stat.clone(),
-            truncated: false,
-        }],
-        issues: Vec::new(),
-        feedback: None,
-        degraded: true,
-        degraded_reason: Some(
-            "M1.2 尚未启用独立 Verifier，仅记录 Worker 完成状态与 diff 摘要；完整校验与返工将在 M1.3 实现"
-                .to_string(),
-        ),
-        commit_sha: Some(snapshot.head_sha.clone()),
-        diff_sha256: Some(snapshot.diff_sha256.clone()),
-        duration_ms: 0,
-    }
 }
 
 fn compute_run_status(schedule: &DagSchedule) -> RunStatus {

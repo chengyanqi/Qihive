@@ -135,6 +135,26 @@ fn worker_sse(turn: usize) -> Vec<String> {
     }
 }
 
+fn verifier_sse() -> Vec<String> {
+    let arguments = json!({
+        "verdict": "passed",
+        "score": 1.0,
+        "summary": "结果文件符合验收标准",
+        "issues": []
+    })
+    .to_string();
+    vec![
+        sse(json!({"choices": [{"delta": {"tool_calls": [{
+            "index": 0,
+            "id": "call_verify",
+            "type": "function",
+            "function": {"name": "submit_verification", "arguments": arguments}
+        }]}, "finish_reason": "tool_calls"}]})),
+        sse(json!({"choices": [], "usage": {"prompt_tokens": 20, "completion_tokens": 5}})),
+        "data: [DONE]\n\n".to_string(),
+    ]
+}
+
 fn run_args(home: &Path, repo: &Path, base_url: &str, extra: &[&str]) -> std::process::Output {
     let mut command = Command::new(qihive_bin());
     command
@@ -192,12 +212,17 @@ async fn test_cli_run_full_flow_with_plan_file_and_mock_http_provider() {
     let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
     let captured_server = captured.clone();
     let server = tokio::spawn(async move {
-        for turn in 0..2 {
+        for turn in 0..3 {
             let (mut stream, _) = listener.accept().await.unwrap();
             let body = read_http_body(&mut stream).await.unwrap();
             let value: Value = serde_json::from_str(&body).unwrap();
             captured_server.lock().unwrap().push(value);
-            send_sse(&mut stream, &worker_sse(turn)).await;
+            let chunks = if turn < 2 {
+                worker_sse(turn)
+            } else {
+                verifier_sse()
+            };
+            send_sse(&mut stream, &chunks).await;
         }
     });
 
@@ -228,7 +253,11 @@ async fn test_cli_run_full_flow_with_plan_file_and_mock_http_provider() {
     let run_id = summary.run_id.clone();
     assert_eq!(branch, format!("qihive/{run_id}/t1"));
     assert!(t1.commit_sha.is_some());
-    assert!(t1.verification.as_ref().unwrap().degraded);
+    let verification = t1.verification.as_ref().unwrap();
+    assert!(!verification.degraded);
+    assert!(verification.ok());
+    assert_eq!(verification.verifier, "llm");
+    assert!(verification.summary.contains("符合验收标准"));
     let report_path = summary.report_path.clone().unwrap();
     assert!(Path::new(&report_path).is_file());
 
@@ -270,12 +299,14 @@ async fn test_cli_run_full_flow_with_plan_file_and_mock_http_provider() {
     let run_snapshot: RunSnapshot =
         serde_json::from_str(&fs::read_to_string(run_dir.join("run.json")).unwrap()).unwrap();
     assert_eq!(run_snapshot.status, RunStatus::Completed);
-    assert_eq!(run_snapshot.total_tokens, 38);
+    assert_eq!(run_snapshot.total_tokens, 63);
     assert_eq!(run_snapshot.total_turns, 2);
     let task_snapshot: TaskSnapshot =
         serde_json::from_str(&fs::read_to_string(run_dir.join("tasks/t1/task.json")).unwrap())
             .unwrap();
     assert_eq!(task_snapshot.status, TaskStatus::Completed);
+    assert_eq!(task_snapshot.tokens_used, 63);
+    assert!(task_snapshot.last_verification.as_ref().unwrap().ok());
     assert!(task_snapshot.worktree_removed);
     let worktree_path = home.join("worktrees").join(&run_id).join("t1");
     assert!(!worktree_path.exists());
@@ -291,7 +322,10 @@ async fn test_cli_run_full_flow_with_plan_file_and_mock_http_provider() {
     let report = fs::read_to_string(&report_path).unwrap();
     assert!(report.contains("编写结果文件"));
     assert!(report.contains(&branch));
-    assert!(report.contains("degraded"));
+    assert!(report.contains("degraded=否"));
+    assert!(report.contains("verifier=`llm`"));
+    assert!(report.contains("结果文件符合验收标准"));
+    assert!(report.contains("llm:acceptance"));
 
     // 事件完整且 seq 单调
     let events: Vec<SequencedClusterEvent> = fs::read_to_string(run_dir.join("events.jsonl"))
@@ -327,7 +361,7 @@ async fn test_cli_run_full_flow_with_plan_file_and_mock_http_provider() {
         }
     )));
     assert!(events.iter().any(
-        |e| matches!(&e.event, ClusterEvent::VerificationFinished { result, .. } if result.degraded)
+        |e| matches!(&e.event, ClusterEvent::VerificationFinished { result, .. } if result.verifier == "llm" && result.ok())
     ));
     assert!(events.iter().any(|e| matches!(
         &e.event,
@@ -352,12 +386,27 @@ async fn test_cli_run_full_flow_with_plan_file_and_mock_http_provider() {
 
     // mock 服务器收到的 Worker 请求符合预期
     let requests = captured.lock().unwrap();
-    assert_eq!(requests.len(), 2);
+    assert_eq!(requests.len(), 3);
     let second_request_text = requests[1].to_string();
     assert!(
         second_request_text.contains("command_denied"),
         "第二次请求应包含被拒绝的 run_shell 工具结果：{second_request_text}"
     );
+    let verify_request = &requests[2];
+    let verify_tool_names: Vec<&str> = verify_request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| tool.pointer("/function/name").and_then(Value::as_str))
+        .collect();
+    assert!(verify_tool_names.contains(&"submit_verification"));
+    assert!(verify_tool_names.contains(&"read_file"));
+    assert!(!verify_tool_names.contains(&"write_file"));
+    assert!(!verify_tool_names.contains(&"edit_file"));
+    assert!(!verify_tool_names.contains(&"run_shell"));
+    let verify_request_text = verify_request.to_string();
+    assert!(verify_request_text.contains("独立 Verifier"));
+    assert!(verify_request_text.contains("验收标准"));
     let first = &requests[0];
     assert_eq!(first["model"], "mock-worker");
     assert_eq!(first["stream"], true);
@@ -449,8 +498,32 @@ fn test_cli_run_help_lists_m12_options() {
         "--max-task-secs",
         "--allow-shell",
         "--extend-budget",
+        "--verify",
+        "--no-auto-verify",
         "--json",
     ] {
         assert!(stdout.contains(needle), "run 帮助缺少 {needle}：{stdout}");
+    }
+}
+
+#[test]
+fn test_cli_run_rejects_unsafe_verify_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    for invalid in ["rm -rf /", "git push origin main", "cargo test; echo hi"] {
+        let output = Command::new(qihive_bin())
+            .current_dir(dir.path())
+            .env("QIHIVE_HOME", &home)
+            .env_remove("QIHIVE_API_KEY")
+            .args(["run", "实现功能", "--verify-command", invalid])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "命令：{invalid}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("--verify-command") && stderr.contains("安全校验"),
+            "invalid={invalid} stderr={stderr}"
+        );
     }
 }

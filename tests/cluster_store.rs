@@ -75,6 +75,7 @@ fn sample_verification() -> VerificationResult {
         feedback: None,
         degraded: false,
         degraded_reason: None,
+        unverified: false,
         commit_sha: Some("abc".into()),
         diff_sha256: Some("def".into()),
         duration_ms: 5,

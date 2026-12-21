@@ -330,15 +330,35 @@ pub struct VerificationResult {
     #[serde(default)]
     pub degraded: bool,
     pub degraded_reason: Option<String>,
+    /// `--verify none` 显式跳过校验时的标记（正常校验结果不输出该字段）
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unverified: bool,
     pub commit_sha: Option<String>,
     pub diff_sha256: Option<String>,
     pub duration_ms: u64,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl VerificationResult {
     /// 是否真正通过校验（结论为 Passed 且 passed=true）
     pub fn ok(&self) -> bool {
         self.verdict == Verdict::Passed && self.passed
+    }
+
+    /// 中文校验结论标签（含降级/跳过标注）
+    pub fn verdict_label(&self) -> &'static str {
+        if self.unverified {
+            return "已跳过（未验证）";
+        }
+        match self.verdict {
+            Verdict::Passed if self.degraded => "通过（降级）",
+            Verdict::Passed => "通过",
+            Verdict::Failed => "未通过",
+            Verdict::Error => "校验错误",
+        }
     }
 }
 
@@ -712,6 +732,7 @@ mod tests {
             feedback: None,
             degraded: false,
             degraded_reason: None,
+            unverified: false,
             commit_sha: None,
             diff_sha256: None,
             duration_ms: 12,

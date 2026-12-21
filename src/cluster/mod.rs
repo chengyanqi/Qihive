@@ -2,7 +2,8 @@
 //!
 //! M1.0：数据模型、DAG/Planner 与调度状态机骨架；
 //! M1.1：git worktree 管理、RunStore 持久化、事件总线与单 Worker 顺序执行；
-//! M1.2：多 Worker 并发调度、预算账本（70%/90%/100%）、失败重试矩阵与 Worker Shell 命令安全策略。
+//! M1.2：多 Worker 并发调度、预算账本（70%/90%/100%）、失败重试矩阵与 Worker Shell 命令安全策略；
+//! M1.3：独立 Verifier（Command / LLM / Composite）、静态检查、返工闭环与校验结果落盘。
 
 pub mod aggregate;
 pub mod budget;
@@ -13,6 +14,7 @@ pub mod planner;
 pub mod scheduler;
 pub mod shell_policy;
 pub mod store;
+pub mod verifier;
 pub mod worker;
 pub mod worktree;
 
@@ -35,6 +37,12 @@ pub use shell_policy::{
     build_worker_shell_policy, build_worker_tool_registry, GuardedShellTool, WorkerShellPolicy,
 };
 pub use store::{run_dir, runs_dir, RunStore, SharedRunStore};
+pub use verifier::{
+    resolve_verify_commands, submit_verification_schema, CommandOutcome, CommandVerifier,
+    CompositeVerifier, LlmVerifier, VerificationContext, Verifier, VerifyMode, VerifySettings,
+    DEFAULT_LLM_VERIFIER_MAX_TURNS, DEFAULT_VERIFY_COMMAND_TIMEOUT_SECS, DEFAULT_VERIFY_DIFF_CHARS,
+    DEFAULT_VERIFY_OUTPUT_CHARS, MAX_VERIFICATION_SUBMIT_ATTEMPTS, SUBMIT_VERIFICATION_TOOL_NAME,
+};
 pub use worker::{build_worker_prompt, WorkerEngine, WorkerExecution};
 pub use worktree::{
     CleanupOutcome, CleanupPolicy, DependencyBase, DiffInfo, GitWorktreeManager, SnapshotInfo,

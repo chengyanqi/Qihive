@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 
-use crate::cluster::PlannerFallback;
+use crate::cluster::{PlannerFallback, VerifyMode};
 use crate::provider::ProviderKind;
 
 /// Qihive：低开销、高性能的编码 Agent 集群工具（M0 单 Agent 内核）
@@ -85,7 +85,7 @@ pub enum Commands {
     Run(RunArgs),
 }
 
-/// `qihive run` 参数（M1.1 仅支持 `--agents 1` 顺序执行）
+/// `qihive run` 参数（M1.3 多 Worker 并发调度 + 独立 Verifier 与返工闭环）
 #[derive(Debug, Clone, Args)]
 pub struct RunArgs {
     /// 模型服务协议（未指定时沿用顶层参数 / 环境变量 / 配置文件）
@@ -128,9 +128,17 @@ pub struct RunArgs {
     #[arg(long)]
     pub allow_planner_commands: bool,
 
-    /// 额外允许的校验命令（可重复指定）
+    /// 额外允许的校验命令（可重复指定；同时作为任务级校验命令参与 Verifier 执行与 Worker Shell 白名单）
     #[arg(long = "verify-command", value_name = "CMD")]
     pub verify_commands: Vec<String>,
+
+    /// 校验模式：auto（先命令后 LLM 审查）、commands（仅命令）、llm（仅独立 LLM 审查）、none（跳过校验）
+    #[arg(long, value_enum, default_value_t = VerifyMode::Auto, value_name = "MODE")]
+    pub verify: VerifyMode,
+
+    /// 关闭自动探测的仓库校验命令（仅使用计划与 --verify-command 指定的命令）
+    #[arg(long)]
+    pub no_auto_verify: bool,
 
     /// 给 Planner 的补充约束
     #[arg(long, value_name = "TEXT")]

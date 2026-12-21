@@ -1,6 +1,7 @@
 //! 运行结果汇总：把任务快照组装为 `RunSummary` 与中文 Markdown 报告。
 //!
-//! M1.2 默认不自动合并到用户分支，报告与补丁用于人工审查。
+//! M1.3 默认不自动合并到用户分支，报告与补丁用于人工审查；
+//! 报告完整展示 Verifier 结论、检查项、问题与返工反馈。
 
 use super::model::{Plan, RunMeta, RunStatus, RunSummary, TaskSnapshot, TaskSummary};
 
@@ -96,14 +97,14 @@ fn render_overview(run: &RunMeta, summary: &RunSummary) -> String {
         run.provider, run.model
     ));
     text.push_str(&format!(
-        "- **Worker 并发**：配置上限 {}（M1.2 支持多 Worker 并发与写范围冲突串行化）\n",
+        "- **Worker 并发**：配置上限 {}（多 Worker 并发与写范围冲突串行化）\n",
         run.agents
     ));
     text.push_str(&format!(
         "- **耗时 / 用量**：{} ms，{} 轮模型调用，{} tokens\n",
         summary.duration_ms, summary.total_turns, summary.total_tokens
     ));
-    text.push_str("- **阶段说明**：M1.2 已完成多 Worker 并发、依赖基线、预算账本/墙钟控制、失败重试与 Shell 命令策略；独立 Verifier、返工与恢复属于后续里程碑，本报告中的校验结果仅记录 diff 摘要并标记为 degraded。\n\n");
+    text.push_str("- **阶段说明**：M1.3 已启用独立 Verifier（静态检查 + 命令校验 + 只读 LLM 审查 / Composite）；校验失败时在同一 worktree/分支/会话携带反馈自动返工，校验结果完整写入 `tasks/<id>/verifications/` 与 `summary.json`。无可用校验能力时会明确标记 `degraded`。\n\n");
     text
 }
 
@@ -136,20 +137,26 @@ fn render_plan_section(plan: &Plan) -> String {
 
 fn render_task_table(summary: &RunSummary) -> String {
     let mut text = String::from("## 任务结果\n\n");
-    text.push_str("| 任务 | 标题 | 状态 | 尝试 | 提交 | 轮次 | Tokens | 分支 |\n");
-    text.push_str("| --- | --- | --- | --- | --- | --- | --- | --- |\n");
+    text.push_str("| 任务 | 标题 | 状态 | 尝试 | 校验 | 提交 | 轮次 | Tokens | 分支 |\n");
+    text.push_str("| --- | --- | --- | --- | --- | --- | --- | --- | --- |\n");
     for task in &summary.tasks {
         let commit = task
             .commit_sha
             .as_deref()
             .map(short_sha)
             .unwrap_or_else(|| "（无改动）".to_string());
+        let verification = task
+            .verification
+            .as_ref()
+            .map(|result| result.verdict_label())
+            .unwrap_or("-");
         text.push_str(&format!(
-            "| `{}` | {} | {} | {} | `{}` | {} | {} | `{}` |\n",
+            "| `{}` | {} | {} | {} | {} | `{}` | {} | {} | `{}` |\n",
             task.task_id,
             escape_pipes(&task.title),
             task.status.label(),
             task.attempts,
+            verification,
             commit,
             task.turns_used,
             task.tokens_used,
@@ -216,13 +223,7 @@ fn render_task_section(plan_task: &super::model::Task, snapshot: &TaskSnapshot) 
         snapshot.task_id
     ));
     if let Some(verification) = &snapshot.last_verification {
-        text.push_str(&format!(
-            "- **校验**：{}（verifier=`{}`，degraded={}）— {}\n",
-            verification.verdict_label(),
-            verification.verifier,
-            yes_no(verification.degraded),
-            verification.summary
-        ));
+        text.push_str(&render_verification_summary(verification));
     } else {
         text.push_str("- **校验**：未执行\n");
     }
@@ -233,6 +234,91 @@ fn render_task_section(plan_task: &super::model::Task, snapshot: &TaskSnapshot) 
         ));
     }
     text.push('\n');
+    text
+}
+
+fn render_verification_summary(verification: &super::model::VerificationResult) -> String {
+    let mut text = String::new();
+    text.push_str(&format!(
+        "- **校验**：{}（verifier=`{}`，degraded={}，耗时 {} ms）\n",
+        verification.verdict_label(),
+        verification.verifier,
+        yes_no(verification.degraded),
+        verification.duration_ms
+    ));
+    text.push_str(&format!("  - 摘要：{}\n", verification.summary.trim()));
+    if let Some(score) = verification.score {
+        text.push_str(&format!("  - 评分：{score:.2}\n"));
+    }
+    if let Some(reason) = &verification.degraded_reason {
+        text.push_str(&format!("  - 降级原因：{}\n", reason.trim()));
+    }
+    if verification.unverified {
+        text.push_str("  - 未验证提示：本次运行使用 `--verify none` 跳过了校验\n");
+    }
+    if let Some(commit) = &verification.commit_sha {
+        text.push_str(&format!("  - 校验对象提交：`{}`\n", short_sha(commit)));
+    }
+    if let Some(sha) = &verification.diff_sha256 {
+        text.push_str(&format!("  - diff SHA-256：`{sha}`\n"));
+    }
+    if !verification.checks.is_empty() {
+        text.push_str("  - 检查项：\n");
+        for check in &verification.checks {
+            let exit = check
+                .exit_code
+                .map(|code| code.to_string())
+                .unwrap_or_else(|| "无".to_string());
+            let truncated = if check.truncated {
+                "，输出已截断"
+            } else {
+                ""
+            };
+            text.push_str(&format!(
+                "    - `{}`：{}（退出码 {}，耗时 {} ms{}）\n",
+                check.name,
+                if check.passed { "通过" } else { "未通过" },
+                exit,
+                check.duration_ms,
+                truncated
+            ));
+            let excerpt = check.output_excerpt.trim();
+            if !excerpt.is_empty() {
+                for line in excerpt.lines() {
+                    text.push_str(&format!("      > {line}\n"));
+                }
+            }
+        }
+    }
+    if !verification.issues.is_empty() {
+        text.push_str("  - 问题：\n");
+        for issue in &verification.issues {
+            let severity = match issue.severity {
+                super::model::IssueSeverity::Info => "info",
+                super::model::IssueSeverity::Warning => "warning",
+                super::model::IssueSeverity::Error => "error",
+            };
+            let location = match (&issue.file, issue.line) {
+                (Some(file), Some(line)) => format!("（{file}:{line}）"),
+                (Some(file), None) => format!("（{file}）"),
+                _ => String::new(),
+            };
+            text.push_str(&format!(
+                "    - [{severity}] {}{}\n",
+                location,
+                issue.message.trim()
+            ));
+            if let Some(suggestion) = &issue.suggestion {
+                text.push_str(&format!("      - 建议：{}\n", suggestion.trim()));
+            }
+        }
+    }
+    if let Some(feedback) = &verification.feedback {
+        text.push_str(&format!(
+            "  - 返工反馈：{}\n",
+            feedback.trim().replace('\n', " ")
+        ));
+    }
     text
 }
 
@@ -273,18 +359,4 @@ fn short_sha(sha: &str) -> String {
 
 fn escape_pipes(text: &str) -> String {
     text.replace('|', "\\|")
-}
-
-trait VerdictLabel {
-    fn verdict_label(&self) -> &'static str;
-}
-
-impl VerdictLabel for super::model::VerificationResult {
-    fn verdict_label(&self) -> &'static str {
-        match self.verdict {
-            super::model::Verdict::Passed => "通过（简化）",
-            super::model::Verdict::Failed => "未通过",
-            super::model::Verdict::Error => "校验错误",
-        }
-    }
 }

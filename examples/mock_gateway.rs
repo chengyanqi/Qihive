@@ -8,6 +8,9 @@
 //! 4. run_shell 执行命令查看文件内容
 //! 5. 输出最终答复
 //!
+//! 另支持 M1.3 独立 Verifier 请求：当请求 tools 含 `submit_verification` 时返回校验结论；
+//! 可通过环境变量 `MOCK_GATEWAY_VERIFY_FAIL_FIRST=<N>` 让前 N 次校验返回 failed 以演示返工闭环。
+//!
 //! 用法：`cargo run --example mock_gateway -- openai 18080`
 //!       `cargo run --example mock_gateway -- anthropic 18080`
 
@@ -47,16 +50,24 @@ fn main() -> io::Result<()> {
     println!(
         "示例：qihive --provider {name} --model mock-model --base-url http://127.0.0.1:{port}/v1 --api-key mock-key --print --yolo \"请演示读写文件并执行命令\""
     );
+    let mut verify_fail_remaining = std::env::var("MOCK_GATEWAY_VERIFY_FAIL_FIRST")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(0);
     for incoming in listener.incoming() {
         let mut stream = incoming?;
-        if let Err(err) = handle_connection(protocol, &mut stream) {
+        if let Err(err) = handle_connection(protocol, &mut stream, &mut verify_fail_remaining) {
             eprintln!("[mock] 处理请求失败：{err}");
         }
     }
     Ok(())
 }
 
-fn handle_connection(protocol: Protocol, stream: &mut TcpStream) -> io::Result<()> {
+fn handle_connection(
+    protocol: Protocol,
+    stream: &mut TcpStream,
+    verify_fail_remaining: &mut usize,
+) -> io::Result<()> {
     let request = match read_request(stream)? {
         Some(value) => value,
         None => return Ok(()),
@@ -71,10 +82,28 @@ fn handle_connection(protocol: Protocol, stream: &mut TcpStream) -> io::Result<(
         };
         return write_sse_chunks(stream, &chunks);
     }
+    if is_verifier_request(protocol, &request) {
+        let fail = *verify_fail_remaining > 0;
+        if fail {
+            *verify_fail_remaining -= 1;
+        }
+        eprintln!(
+            "[mock] 收到 Verifier 请求（协议={protocol:?}，返回 {}）",
+            if fail { "failed" } else { "passed" }
+        );
+        let chunks = match protocol {
+            Protocol::OpenAi => build_openai_verifier_chunks(fail),
+            Protocol::Anthropic => build_anthropic_verifier_chunks(fail),
+        };
+        return write_sse_chunks(stream, &chunks);
+    }
     let tool_results = count_tool_results(protocol, &request);
     log_tool_results(protocol, &request);
     eprintln!("[mock] 收到请求（协议={protocol:?}，已完成工具数={tool_results}）");
-    let (preamble, tool, final_text) = plan_step(tool_results);
+    let demo_suffix = extract_task_id(&request)
+        .map(|task_id| format!("-{task_id}"))
+        .unwrap_or_default();
+    let (preamble, tool, final_text) = plan_step(tool_results, &demo_suffix);
     let chunks = match protocol {
         Protocol::OpenAi => build_openai_chunks(tool_results, preamble, tool, final_text),
         Protocol::Anthropic => build_anthropic_chunks(tool_results, preamble, tool, final_text),
@@ -106,6 +135,140 @@ fn is_planner_request(protocol: Protocol, request: &Value) -> bool {
             .iter()
             .any(|tool| tool.get("name").and_then(Value::as_str) == Some("submit_plan")),
     }
+}
+
+fn is_verifier_request(protocol: Protocol, request: &Value) -> bool {
+    let Some(tools) = request.get("tools").and_then(Value::as_array) else {
+        return false;
+    };
+    match protocol {
+        Protocol::OpenAi => tools.iter().any(|tool| {
+            tool.pointer("/function/name").and_then(Value::as_str) == Some("submit_verification")
+        }),
+        Protocol::Anthropic => tools
+            .iter()
+            .any(|tool| tool.get("name").and_then(Value::as_str) == Some("submit_verification")),
+    }
+}
+
+fn verifier_result_argument(fail: bool) -> String {
+    if fail {
+        json!({
+            "verdict": "failed",
+            "score": 0.4,
+            "summary": "模拟校验未通过：仍需修复",
+            "issues": [{
+                "severity": "error",
+                "message": "mock 网关模拟缺陷：目标文件内容未满足验收标准",
+                "file": "qihive-demo.txt",
+                "suggestion": "请根据反馈修复目标文件后重新提交"
+            }],
+            "feedback": "mock 网关模拟：上一轮校验未通过，请修复目标文件后重新提交。"
+        })
+        .to_string()
+    } else {
+        json!({
+            "verdict": "passed",
+            "score": 1.0,
+            "summary": "mock 校验通过：变更符合任务要求",
+            "issues": []
+        })
+        .to_string()
+    }
+}
+
+fn build_openai_verifier_chunks(fail: bool) -> Vec<String> {
+    let argument_text = verifier_result_argument(fail);
+    let mut chunks = vec![
+        sse_data(json!({
+            "choices": [{"index": 0, "delta": {"role": "assistant", "content": "开始独立审查。"}}]
+        })),
+        sse_data(json!({
+            "choices": [{"index": 0, "delta": {"tool_calls": [{
+                "index": 0,
+                "id": "call_verify_demo",
+                "type": "function",
+                "function": {"name": "submit_verification", "arguments": ""}
+            }]}}]
+        })),
+    ];
+    let parts = split_text(&argument_text, (argument_text.chars().count() / 2).max(1));
+    for part in &parts {
+        chunks.push(sse_data(json!({
+            "choices": [{"index": 0, "delta": {"tool_calls": [{
+                "index": 0,
+                "function": {"arguments": part}
+            }]}}]
+        })));
+    }
+    chunks.push(sse_data(json!({
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]
+    })));
+    chunks.push(sse_data(json!({
+        "choices": [],
+        "usage": {"prompt_tokens": 150, "completion_tokens": 40}
+    })));
+    chunks.push("data: [DONE]\n\n".to_string());
+    chunks
+}
+
+fn build_anthropic_verifier_chunks(fail: bool) -> Vec<String> {
+    let argument_text = verifier_result_argument(fail);
+    let mut chunks = Vec::new();
+    chunks.push(sse_event(
+        "message_start",
+        json!({
+            "type": "message_start",
+            "message": {
+                "id": "msg_verify_demo",
+                "type": "message",
+                "role": "assistant",
+                "content": [],
+                "model": "mock-claude",
+                "stop_reason": null,
+                "stop_sequence": null,
+                "usage": {"input_tokens": 160, "output_tokens": 1}
+            }
+        }),
+    ));
+    chunks.push(sse_event(
+        "content_block_start",
+        json!({
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {
+                "type": "tool_use",
+                "id": "toolu_verify_demo",
+                "name": "submit_verification",
+                "input": {}
+            }
+        }),
+    ));
+    let parts = split_text(&argument_text, (argument_text.chars().count() / 2).max(1));
+    for part in &parts {
+        chunks.push(sse_event(
+            "content_block_delta",
+            json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "input_json_delta", "partial_json": part}
+            }),
+        ));
+    }
+    chunks.push(sse_event(
+        "content_block_stop",
+        json!({"type": "content_block_stop", "index": 0}),
+    ));
+    chunks.push(sse_event(
+        "message_delta",
+        json!({
+            "type": "message_delta",
+            "delta": {"stop_reason": "tool_use", "stop_sequence": null},
+            "usage": {"output_tokens": 40}
+        }),
+    ));
+    chunks.push(sse_event("message_stop", json!({"type": "message_stop"})));
+    chunks
 }
 
 fn demo_plan() -> Value {
@@ -255,18 +418,37 @@ fn build_anthropic_planner_chunks(argument_text: &str) -> Vec<String> {
     chunks
 }
 
-fn plan_step(step: usize) -> (&'static str, Option<(&'static str, Value)>, &'static str) {
-    let shell_command = if cfg!(windows) {
-        "Get-Content -Raw -Encoding UTF8 qihive-demo.txt"
+fn extract_task_id(request: &Value) -> Option<String> {
+    let text = request.get("messages")?.to_string();
+    let marker = "任务 ID：";
+    let start = text.find(marker)? + marker.len();
+    let task_id: String = text[start..]
+        .chars()
+        .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '-')
+        .collect();
+    if task_id.is_empty() {
+        None
     } else {
-        "cat qihive-demo.txt"
+        Some(task_id)
+    }
+}
+
+fn plan_step(
+    step: usize,
+    demo_suffix: &str,
+) -> (&'static str, Option<(&'static str, Value)>, &'static str) {
+    let file_name = format!("qihive-demo{demo_suffix}.txt");
+    let shell_command = if cfg!(windows) {
+        format!("Get-Content -Raw -Encoding UTF8 {file_name}")
+    } else {
+        format!("cat {file_name}")
     };
     match step {
         0 => (
             "我先创建演示文件。",
             Some((
                 "write_file",
-                json!({"path": "qihive-demo.txt", "content": "Hello, Qihive!\n"}),
+                json!({"path": file_name, "content": "Hello, Qihive!\n"}),
             )),
             "",
         ),
@@ -275,7 +457,7 @@ fn plan_step(step: usize) -> (&'static str, Option<(&'static str, Value)>, &'sta
             Some((
                 "edit_file",
                 json!({
-                    "path": "qihive-demo.txt",
+                    "path": file_name,
                     "old_string": "Hello",
                     "new_string": "你好"
                 }),
@@ -284,7 +466,7 @@ fn plan_step(step: usize) -> (&'static str, Option<(&'static str, Value)>, &'sta
         ),
         2 => (
             "读取文件确认修改结果。",
-            Some(("read_file", json!({"path": "qihive-demo.txt"}))),
+            Some(("read_file", json!({"path": file_name}))),
             "",
         ),
         3 => (
@@ -298,7 +480,7 @@ fn plan_step(step: usize) -> (&'static str, Option<(&'static str, Value)>, &'sta
         _ => (
             "",
             None,
-            "已完成端到端演示：写入并编辑了 qihive-demo.txt，读取文件并执行命令验证了内容。",
+            "已完成端到端演示：写入并编辑了演示文件，读取文件并执行命令验证了内容。",
         ),
     }
 }
@@ -352,17 +534,44 @@ fn count_tool_results(protocol: Protocol, request: &Value) -> usize {
     let Some(messages) = request.get("messages").and_then(Value::as_array) else {
         return 0;
     };
+    // 只统计“最后一条用户提示词”之后的工具结果：
+    // 返工会在同一会话追加新的用户提示词，此时 Worker 演示脚本应从第 1 步重新开始。
     match protocol {
-        Protocol::OpenAi => messages
-            .iter()
-            .filter(|message| message.get("role").and_then(Value::as_str) == Some("tool"))
-            .count(),
-        Protocol::Anthropic => messages
-            .iter()
-            .filter_map(|message| message.get("content").and_then(Value::as_array))
-            .flatten()
-            .filter(|block| block.get("type").and_then(Value::as_str) == Some("tool_result"))
-            .count(),
+        Protocol::OpenAi => {
+            let start = messages
+                .iter()
+                .rposition(|message| message.get("role").and_then(Value::as_str) == Some("user"))
+                .map(|index| index + 1)
+                .unwrap_or(0);
+            messages[start..]
+                .iter()
+                .filter(|message| message.get("role").and_then(Value::as_str) == Some("tool"))
+                .count()
+        }
+        Protocol::Anthropic => {
+            let start = messages
+                .iter()
+                .rposition(|message| {
+                    message.get("role").and_then(Value::as_str) == Some("user")
+                        && message
+                            .get("content")
+                            .and_then(Value::as_array)
+                            .map(|blocks| {
+                                blocks.iter().any(|block| {
+                                    block.get("type").and_then(Value::as_str) == Some("text")
+                                })
+                            })
+                            .unwrap_or(false)
+                })
+                .map(|index| index + 1)
+                .unwrap_or(0);
+            messages[start..]
+                .iter()
+                .filter_map(|message| message.get("content").and_then(Value::as_array))
+                .flatten()
+                .filter(|block| block.get("type").and_then(Value::as_str) == Some("tool_result"))
+                .count()
+        }
     }
 }
 

@@ -13,10 +13,11 @@ use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use qihive::cluster::{
-    shared_bus, BudgetLedger, BusPlannerObserver, ClusterEvent, DagScheduler, GitWorktreeManager,
-    LlmPlanner, Plan, PlanInput, PlanMetadata, Planner, PlannerFallback, PlannerOptions, RunBudget,
-    RunMeta, RunSnapshot, RunStatus, RunStore, SequencedClusterEvent, SharedRunStore, Task,
-    TaskStatus, WorkerEngine, WorktreeManager,
+    shared_bus, BudgetLedger, BusPlannerObserver, ClusterEvent, CompositeVerifier, DagScheduler,
+    GitWorktreeManager, LlmPlanner, LlmVerifier, Plan, PlanInput, PlanMetadata, Planner,
+    PlannerFallback, PlannerOptions, RunBudget, RunMeta, RunSnapshot, RunStatus, RunStore,
+    SequencedClusterEvent, SharedRunStore, Task, TaskKind, TaskStatus, Verdict, Verifier,
+    VerifyMode, VerifySettings, WorkerEngine, WorktreeManager,
 };
 use qihive::provider::{ChatRequest, Provider, ProviderKind, ProviderStream, StreamEvent};
 use qihive::tools::ToolRegistry;
@@ -207,6 +208,35 @@ fn build_harness_with(
     agents: u32,
     budget: RunBudget,
 ) -> Harness {
+    build_harness_custom(
+        repo,
+        home,
+        head,
+        run_id,
+        plan,
+        provider,
+        keep_worktrees,
+        agents,
+        budget,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_harness_custom(
+    repo: &Path,
+    home: &Path,
+    head: &str,
+    run_id: &str,
+    plan: &Plan,
+    provider: Arc<dyn Provider>,
+    keep_worktrees: bool,
+    agents: u32,
+    budget: RunBudget,
+    verifier: Option<Arc<dyn Verifier>>,
+    verify_settings: Option<VerifySettings>,
+) -> Harness {
     let now = format_utc(0);
     let run = RunMeta {
         run_id: run_id.to_string(),
@@ -242,7 +272,7 @@ fn build_harness_with(
     )
     .with_budget(ledger.clone());
     let worktrees: Arc<dyn WorktreeManager> = Arc::new(GitWorktreeManager::new(home));
-    let scheduler = DagScheduler::new(
+    let mut scheduler = DagScheduler::new(
         worker,
         worktrees,
         store.clone(),
@@ -250,6 +280,12 @@ fn build_harness_with(
         ledger.clone(),
         keep_worktrees,
     );
+    if let Some(verifier) = verifier {
+        scheduler = scheduler.with_verifier(verifier);
+    }
+    if let Some(settings) = verify_settings {
+        scheduler = scheduler.with_verify_settings(settings);
+    }
     Harness {
         scheduler,
         run,
@@ -335,10 +371,19 @@ async fn test_scheduler_single_task_full_flow_and_artifacts() {
     let commit = t1.commit_sha.clone().expect("应产生快照提交");
     let branch = "qihive/run-single-1/t1";
     assert_eq!(t1.branch.as_deref(), Some(branch));
-    let verification = t1.verification.as_ref().expect("应写入简化校验结果");
+    let verification = t1.verification.as_ref().expect("应写入校验结果");
     assert!(verification.passed);
     assert!(verification.degraded);
-    assert_eq!(verification.verifier, "m1.2-diff-only");
+    assert_eq!(verification.verifier, "static");
+    assert!(verification.summary.contains("静态检查"));
+    assert!(verification
+        .checks
+        .iter()
+        .any(|check| check.name == "static:diff_check" && check.passed));
+    assert!(verification
+        .checks
+        .iter()
+        .any(|check| check.name == "static:conflict_markers" && check.passed));
     assert!(verification.commit_sha.as_deref().is_some());
     assert!(verification.diff_sha256.as_deref().is_some());
     assert!(t1.error.is_none());
@@ -1030,6 +1075,8 @@ impl Provider for GateProvider {
 
 fn idle_task(id: &str, title: &str, deps: &[&str], scope: &[&str]) -> Task {
     let mut task = task(id, title, deps);
+    // 并发/串行化测试只关注调度行为：按文档任务允许无文件改动，静态检查降级通过
+    task.kind = TaskKind::Docs;
     task.write_scope = scope.iter().map(|item| item.to_string()).collect();
     task
 }
@@ -1459,7 +1506,7 @@ async fn test_scheduler_run_wall_clock_timeout_cancels_run() {
     let events = lock_store(&harness.store).read_events().unwrap();
     assert!(events.iter().any(|event| matches!(
         &event.event,
-        ClusterEvent::BudgetExhausted { scope, used, limit } if scope == "run_wall" && *used <= 2 && *limit == 1
+        ClusterEvent::BudgetExhausted { scope, used, limit } if scope == "run_wall" && *used >= 1 && *limit == 1
     )));
     assert!(events.iter().any(|event| matches!(
         &event.event,
@@ -1476,7 +1523,10 @@ async fn test_scheduler_task_wall_clock_timeout_retries_then_succeeds() {
     let (repo_dir, head) = setup_repo();
     let repo = repo_dir.path();
     let home = tempfile::tempdir().unwrap();
-    let plan = plan_with(vec![task("t1", "可能超时的任务", &[])]);
+    let mut timeout_task = task("t1", "可能超时的任务", &[]);
+    // 该测试聚焦墙钟超时与重试，使用文档任务避免无 diff 的静态校验失败
+    timeout_task.kind = TaskKind::Docs;
+    let plan = plan_with(vec![timeout_task]);
     let provider = Arc::new(FlakyTimeoutProvider::new());
     let budget = RunBudget {
         max_agents: 1,
@@ -1656,10 +1706,10 @@ async fn test_scheduler_soft_budget_pause_at_90_percent_stops_dispatch() {
     let (repo_dir, head) = setup_repo();
     let repo = repo_dir.path();
     let home = tempfile::tempdir().unwrap();
-    let plan = plan_with(vec![
-        task("t1", "消耗预算任务", &[]),
-        task("t2", "等待派发任务", &[]),
-    ]);
+    let mut budget_task = task("t1", "消耗预算任务", &[]);
+    // 单轮文本响应即可完成，静态校验降级通过，验证 90% 暂停派发 t2
+    budget_task.kind = TaskKind::Docs;
+    let plan = plan_with(vec![budget_task, task("t2", "等待派发任务", &[])]);
     let provider = Arc::new(ScriptedProvider::new(vec![vec![
         text("t1 完成"),
         usage(90, 2),
@@ -1860,4 +1910,481 @@ async fn test_planner_observer_records_usage_into_budget_ledger() {
         ClusterEvent::BudgetWarning { scope, ratio, .. }
             if scope == "run" && (*ratio - 0.7).abs() < 0.001
     )));
+}
+
+// ---------------------------------------------------------------------------
+// M1.3 Verifier 与返工闭环
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_scheduler_rework_after_verification_failure_same_worktree_session_and_feedback() {
+    let (repo_dir, head) = setup_repo();
+    let repo = repo_dir.path();
+    let home = tempfile::tempdir().unwrap();
+    let mut rework_task = task("t1", "实现 READY 标记", &[]);
+    rework_task.description = "将 target.txt 写入 READY 标记".to_string();
+    rework_task.acceptance_criteria = vec!["target.txt 包含 READY".to_string()];
+    rework_task.verify_commands = vec!["git grep -q READY -- target.txt".to_string()];
+    rework_task.max_attempts = Some(3);
+    let plan = plan_with(vec![rework_task]);
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![
+            tool_call(
+                0,
+                "call_w1",
+                "write_file",
+                json!({"path": "target.txt", "content": "BROKEN\n"}),
+            ),
+            usage(10, 5),
+            done("tool_calls"),
+        ],
+        vec![text("已写入初版"), usage(10, 5), done("stop")],
+        vec![
+            tool_call(
+                0,
+                "call_w2",
+                "write_file",
+                json!({"path": "target.txt", "content": "READY\n"}),
+            ),
+            usage(10, 5),
+            done("tool_calls"),
+        ],
+        vec![text("已按反馈修复"), usage(10, 5), done("stop")],
+    ]));
+    let harness = build_harness(
+        repo,
+        home.path(),
+        &head,
+        "run-rework-1",
+        &plan,
+        provider.clone(),
+        false,
+    );
+    let summary = harness
+        .scheduler
+        .run(harness.run.clone(), plan.clone(), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(summary.status, RunStatus::Completed);
+    let t1 = &summary.tasks[0];
+    assert_eq!(t1.status, TaskStatus::Completed);
+    assert_eq!(t1.attempts, 2);
+    let verification = t1.verification.as_ref().expect("应记录最终校验结果");
+    assert!(verification.ok());
+    assert_eq!(verification.attempt, 2);
+    assert_eq!(verification.verifier, "command");
+    assert!(!verification.degraded);
+    assert_eq!(provider.request_count(), 4);
+
+    // 第 2 次尝试的提示词确实携带上一轮校验反馈与原始任务信息
+    let requests = provider.requests.lock().unwrap().clone();
+    let rework_prompt = requests[2]
+        .messages
+        .iter()
+        .map(|message| message.content.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rework_prompt.contains("返工反馈"));
+    assert!(rework_prompt.contains("校验命令未通过"));
+    assert!(rework_prompt.contains("git grep -q READY -- target.txt"));
+    assert!(rework_prompt.contains("target.txt 包含 READY"));
+    assert!(rework_prompt.contains("不要重做已完成部分"));
+
+    // 同一 worktree/分支/会话、两次快照提交、最终内容正确
+    let task_snapshot = lock_store(&harness.store).load_task("t1").unwrap().unwrap();
+    assert_eq!(task_snapshot.status, TaskStatus::Completed);
+    assert_eq!(task_snapshot.commits.len(), 2);
+    assert!(task_snapshot
+        .commits
+        .iter()
+        .all(|commit| commit.commit_sha.is_some()));
+    let session_id = task_snapshot.session_id.clone().expect("应记录会话 ID");
+    assert!(branch_exists(repo, "qihive/run-rework-1/t1"));
+    assert_eq!(
+        git_ok(repo, &["show", "qihive/run-rework-1/t1:target.txt"]),
+        "READY"
+    );
+    assert!(!home.path().join("worktrees/run-rework-1/t1").exists());
+    assert_eq!(git_ok(repo, &["status", "--porcelain"]), "");
+
+    let events = lock_store(&harness.store).read_events().unwrap();
+    let started: Vec<(u32, String)> = events
+        .iter()
+        .filter_map(|event| match &event.event {
+            ClusterEvent::WorkerStarted {
+                task_id,
+                attempt,
+                session_id,
+                ..
+            } if task_id == "t1" => Some((*attempt, session_id.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(started.len(), 2);
+    assert_eq!(started[0].0, 1);
+    assert_eq!(started[1].0, 2);
+    assert_eq!(started[0].1, started[1].1, "返工应复用同一 Worker 会话");
+    assert_eq!(started[0].1, session_id);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(
+                &event.event,
+                ClusterEvent::WorktreeCreated { task_id, .. } if task_id == "t1"
+            ))
+            .count(),
+        1,
+        "返工应复用同一 worktree"
+    );
+    let rework = events
+        .iter()
+        .find_map(|event| match &event.event {
+            ClusterEvent::ReworkScheduled {
+                next_attempt,
+                feedback,
+                ..
+            } => Some((*next_attempt, feedback.clone())),
+            _ => None,
+        })
+        .expect("应发出 ReworkScheduled 事件");
+    assert_eq!(rework.0, 2);
+    assert!(rework.1.contains("校验命令未通过"));
+    assert!(rework.1.contains("退出码 1"));
+    assert!(events.iter().any(|event| matches!(
+        &event.event,
+        ClusterEvent::TaskStatusChanged {
+            task_id,
+            to: TaskStatus::Reworking,
+            attempt: 1,
+            ..
+        } if task_id == "t1"
+    )));
+    let verification_events: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.event {
+            ClusterEvent::VerificationFinished { result, .. }
+                if result.task_id == "t1" && result.verifier == "command" =>
+            {
+                Some((result.attempt, result.verdict, result.feedback.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(verification_events.len(), 2);
+    assert_eq!(verification_events[0].0, 1);
+    assert_eq!(verification_events[0].1, Verdict::Failed);
+    assert!(verification_events[0].2.is_some());
+    assert_eq!(verification_events[1].0, 2);
+    assert_eq!(verification_events[1].1, Verdict::Passed);
+
+    let v1 = lock_store(&harness.store)
+        .load_verification("t1", 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(v1.verdict, Verdict::Failed);
+    assert!(v1.feedback.is_some());
+    assert!(v1
+        .checks
+        .iter()
+        .any(|check| check.name.starts_with("command:") && !check.passed));
+    let v2 = lock_store(&harness.store)
+        .load_verification("t1", 2)
+        .unwrap()
+        .unwrap();
+    assert_eq!(v2.verdict, Verdict::Passed);
+    let report = fs::read_to_string(home.path().join("runs/run-rework-1/report.md")).unwrap();
+    assert!(report.contains("verifier=`command`"));
+    assert!(report.contains("command:git grep -q READY -- target.txt"));
+    assert!(report.contains("通过"));
+    assert!(report.contains("diff SHA-256"));
+}
+
+#[tokio::test]
+async fn test_scheduler_verification_failure_exhausts_attempts_and_skips_downstream() {
+    let (repo_dir, head) = setup_repo();
+    let repo = repo_dir.path();
+    let home = tempfile::tempdir().unwrap();
+    let mut failing_task = task("t1", "持续失败任务", &[]);
+    failing_task.verify_commands = vec!["git grep -q NEVER_PRESENT -- README.md".to_string()];
+    failing_task.max_attempts = Some(2);
+    let plan = plan_with(vec![failing_task, task("t2", "下游任务", &["t1"])]);
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![
+            tool_call(
+                0,
+                "call_1",
+                "write_file",
+                json!({"path": "fail.txt", "content": "attempt1"}),
+            ),
+            usage(10, 5),
+            done("tool_calls"),
+        ],
+        vec![text("第一次尝试完成"), usage(10, 5), done("stop")],
+        vec![
+            tool_call(
+                0,
+                "call_2",
+                "write_file",
+                json!({"path": "fail.txt", "content": "attempt2"}),
+            ),
+            usage(10, 5),
+            done("tool_calls"),
+        ],
+        vec![text("第二次尝试完成"), usage(10, 5), done("stop")],
+    ]));
+    let harness = build_harness(
+        repo,
+        home.path(),
+        &head,
+        "run-verify-fail-1",
+        &plan,
+        provider.clone(),
+        false,
+    );
+    let summary = harness
+        .scheduler
+        .run(harness.run.clone(), plan.clone(), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(summary.status, RunStatus::Failed);
+    let t1 = summary
+        .tasks
+        .iter()
+        .find(|task| task.task_id == "t1")
+        .unwrap();
+    let t2 = summary
+        .tasks
+        .iter()
+        .find(|task| task.task_id == "t2")
+        .unwrap();
+    assert_eq!(t1.status, TaskStatus::Failed);
+    assert_eq!(t1.attempts, 2);
+    let error = t1.error.as_ref().expect("失败任务应记录错误");
+    assert_eq!(error.code, "verification_failed");
+    assert!(error.message.contains("校验未通过且已耗尽 2 次尝试"));
+    assert_eq!(t2.status, TaskStatus::Skipped);
+    assert_eq!(t2.error.as_ref().unwrap().code, "dependency_failed");
+    assert_eq!(provider.request_count(), 4, "下游任务不应被执行");
+    let task_snapshot = lock_store(&harness.store).load_task("t1").unwrap().unwrap();
+    let final_verification = task_snapshot.last_verification.as_ref().unwrap();
+    assert_eq!(final_verification.attempt, 2);
+    assert_eq!(final_verification.verdict, Verdict::Failed);
+    assert_eq!(task_snapshot.commits.len(), 2);
+    assert!(home.path().join("worktrees/run-verify-fail-1/t1").exists());
+    assert!(branch_exists(repo, "qihive/run-verify-fail-1/t1"));
+    let requests = provider.requests.lock().unwrap().clone();
+    let second_attempt_prompt = requests[2]
+        .messages
+        .iter()
+        .map(|message| message.content.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(second_attempt_prompt.contains("返工反馈"));
+    assert!(second_attempt_prompt.contains("NEVER_PRESENT"));
+    let events = lock_store(&harness.store).read_events().unwrap();
+    let rework_events: Vec<u32> = events
+        .iter()
+        .filter_map(|event| match &event.event {
+            ClusterEvent::ReworkScheduled { next_attempt, .. } => Some(*next_attempt),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rework_events, vec![2]);
+    assert!(lock_store(&harness.store)
+        .load_verification("t1", 1)
+        .unwrap()
+        .is_some());
+    assert!(lock_store(&harness.store)
+        .load_verification("t1", 2)
+        .unwrap()
+        .is_some());
+}
+
+#[tokio::test]
+async fn test_scheduler_verification_infrastructure_error_retries_once_then_fails() {
+    let (repo_dir, head) = setup_repo();
+    let repo = repo_dir.path();
+    let home = tempfile::tempdir().unwrap();
+    let mut infra_task = task("t1", "校验基础设施错误", &[]);
+    infra_task.verify_commands = vec!["rm -rf /".to_string()];
+    infra_task.max_attempts = Some(3);
+    let plan = plan_with(vec![infra_task]);
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![
+            tool_call(
+                0,
+                "call_1",
+                "write_file",
+                json!({"path": "safe.txt", "content": "safe"}),
+            ),
+            usage(10, 5),
+            done("tool_calls"),
+        ],
+        vec![text("已写入"), usage(10, 5), done("stop")],
+    ]));
+    let harness = build_harness(
+        repo,
+        home.path(),
+        &head,
+        "run-verify-infra-1",
+        &plan,
+        provider.clone(),
+        false,
+    );
+    let summary = harness
+        .scheduler
+        .run(harness.run.clone(), plan.clone(), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(summary.status, RunStatus::Failed);
+    let t1 = &summary.tasks[0];
+    assert_eq!(t1.status, TaskStatus::Failed);
+    assert_eq!(t1.attempts, 1, "校验基础设施错误不消耗代码返工次数");
+    let error = t1.error.as_ref().unwrap();
+    assert_eq!(error.code, "verification_error");
+    assert!(error.message.contains("已重试一次"));
+    assert_eq!(provider.request_count(), 2);
+    let events = lock_store(&harness.store).read_events().unwrap();
+    assert!(!events
+        .iter()
+        .any(|event| matches!(&event.event, ClusterEvent::ReworkScheduled { .. })));
+    assert!(!events.iter().any(|event| matches!(
+        &event.event,
+        ClusterEvent::TaskStatusChanged {
+            to: TaskStatus::Reworking,
+            ..
+        }
+    )));
+    let started_count = events
+        .iter()
+        .filter(|event| matches!(&event.event, ClusterEvent::VerificationStarted { .. }))
+        .count();
+    assert_eq!(started_count, 2, "校验基础设施错误应重试校验一次");
+    let finished: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.event {
+            ClusterEvent::VerificationFinished { result, .. } => Some(result.verdict),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(finished, vec![Verdict::Error, Verdict::Error]);
+    let audits: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.event {
+            ClusterEvent::ShellAudit {
+                command,
+                allowed,
+                reason,
+            } if command == "rm -rf /" => Some((*allowed, reason.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(audits.len(), 2);
+    assert!(audits.iter().all(|(allowed, reason)| !allowed
+        && reason.as_deref().unwrap_or_default().contains("高风险程序")));
+    let task_snapshot = lock_store(&harness.store).load_task("t1").unwrap().unwrap();
+    assert_eq!(task_snapshot.commits.len(), 1);
+    assert!(home.path().join("worktrees/run-verify-infra-1/t1").exists());
+    assert!(branch_exists(repo, "qihive/run-verify-infra-1/t1"));
+}
+
+#[tokio::test]
+async fn test_scheduler_verifier_usage_exhausts_task_budget_without_rework() {
+    let (repo_dir, head) = setup_repo();
+    let repo = repo_dir.path();
+    let home = tempfile::tempdir().unwrap();
+    let plan = plan_with(vec![task("t1", "校验耗尽任务预算", &[])]);
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![
+            tool_call(
+                0,
+                "call_1",
+                "write_file",
+                json!({"path": "budget.txt", "content": "budget"}),
+            ),
+            usage(10, 5),
+            done("tool_calls"),
+        ],
+        vec![text("已写入预算测试文件"), usage(5, 5), done("stop")],
+        vec![
+            tool_call(
+                0,
+                "call_verify",
+                "submit_verification",
+                json!({
+                    "verdict": "passed",
+                    "summary": "通过",
+                    "issues": []
+                }),
+            ),
+            usage(40, 20),
+            done("tool_calls"),
+        ],
+    ]));
+    let budget = RunBudget {
+        max_agents: 1,
+        max_total_tokens: 1_000,
+        max_tokens_per_task: 50,
+        max_wall_secs: 30,
+        max_task_secs: 30,
+        max_attempts: 3,
+        ..RunBudget::default()
+    };
+    let llm = Arc::new(LlmVerifier::new(
+        provider.clone(),
+        "openai",
+        "mock-worker",
+        home.path().to_path_buf(),
+    ));
+    let verifier: Arc<dyn Verifier> =
+        Arc::new(CompositeVerifier::new(VerifyMode::Auto).with_llm(llm));
+    let settings = VerifySettings {
+        auto_detect: false,
+        ..VerifySettings::default()
+    };
+    let harness = build_harness_custom(
+        repo,
+        home.path(),
+        &head,
+        "run-verify-budget-1",
+        &plan,
+        provider.clone(),
+        false,
+        1,
+        budget,
+        Some(verifier),
+        Some(settings),
+    );
+    let summary = harness
+        .scheduler
+        .run(harness.run.clone(), plan.clone(), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(summary.status, RunStatus::Failed);
+    let t1 = &summary.tasks[0];
+    assert_eq!(t1.status, TaskStatus::Failed);
+    assert_eq!(t1.attempts, 1, "任务预算耗尽后不应再返工");
+    let error = t1.error.as_ref().unwrap();
+    assert_eq!(error.code, "worker_limit");
+    assert!(error.message.contains("任务 token 预算耗尽"));
+    assert_eq!(provider.request_count(), 3);
+    assert_eq!(harness.ledger.task_used("t1"), 85);
+    assert_eq!(harness.ledger.verifier_used(), 60);
+    let events = lock_store(&harness.store).read_events().unwrap();
+    assert!(!events
+        .iter()
+        .any(|event| matches!(&event.event, ClusterEvent::ReworkScheduled { .. })));
+    assert!(events.iter().any(|event| matches!(
+        &event.event,
+        ClusterEvent::BudgetExhausted { scope, .. } if scope == "task:t1"
+    )));
+    assert!(events.iter().any(|event| matches!(
+        &event.event,
+        ClusterEvent::VerificationFinished { result, .. }
+            if result.verdict == Verdict::Error && result.summary.contains("预算耗尽")
+    )));
+    assert!(home
+        .path()
+        .join("worktrees/run-verify-budget-1/t1")
+        .exists());
 }

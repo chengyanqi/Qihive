@@ -14,10 +14,11 @@ use crate::cli::{Cli, RunArgs};
 use crate::cluster::{
     build_run_summary, build_worker_shell_policy, build_worker_tool_registry, collect_plan_input,
     ensure_no_persist_error, load_and_validate_plan_file, render_report_markdown, shared_bus,
-    BudgetLedger, BusPlannerObserver, ClusterEvent, ClusterEventBus, DagScheduler,
-    GitWorktreeManager, LlmPlanner, Plan, PlanInput, PlanInputOptions, PlanMetadata,
-    PlanValidationOptions, Planner, PlannerOptions, RunBudget, RunMeta, RunSnapshot, RunStatus,
-    RunStore, RunSummary, SharedRunStore, VerifyCommandPolicy, WorkerEngine, WorktreeManager,
+    validate_command_safety, BudgetLedger, BusPlannerObserver, ClusterEvent, ClusterEventBus,
+    CompositeVerifier, DagScheduler, GitWorktreeManager, LlmPlanner, LlmVerifier, Plan, PlanInput,
+    PlanInputOptions, PlanMetadata, PlanValidationOptions, Planner, PlannerOptions, RunBudget,
+    RunMeta, RunSnapshot, RunStatus, RunStore, RunSummary, SharedRunStore, Verifier,
+    VerifyCommandPolicy, VerifyMode, VerifySettings, WorkerEngine, WorktreeManager,
     DEFAULT_MAX_TASK_SECS, DEFAULT_MAX_TOKENS_PER_TASK, DEFAULT_MAX_TOTAL_TOKENS,
     DEFAULT_MAX_WALL_SECS, MAX_TASKS_LIMIT,
 };
@@ -70,14 +71,60 @@ pub async fn run_run_command(args: &RunArgs, root: &Cli, home: &Path) -> AppResu
         Ok(plan) => plan,
         Err(err) => return handle_plan_failure(err, &run_meta, &store, &bus, started_at),
     };
+    let mut shell_input = plan_input.clone();
+    if args.no_auto_verify {
+        shell_input.suggested_verify_commands.clear();
+    }
     let shell_policy =
-        build_worker_shell_policy(&plan, &plan_input, args.allow_shell, &args.verify_commands);
+        build_worker_shell_policy(&plan, &shell_input, args.allow_shell, &args.verify_commands);
     let tools = Arc::new(build_worker_tool_registry(shell_policy, Some(bus.clone())));
+    let verify_settings = VerifySettings {
+        auto_detect: !args.no_auto_verify,
+        cli_verify_commands: args.verify_commands.clone(),
+        detected_commands: if args.no_auto_verify {
+            Vec::new()
+        } else {
+            plan_input.suggested_verify_commands.clone()
+        },
+        verifier_max_tokens: budget.verifier_max_tokens,
+    };
+    let verifier = build_run_verifier(args, &config, home, provider.clone());
     execute_run_and_finalize(
-        args, home, &config, provider, tools, run_meta, plan, store, bus, budget, ledger,
+        args,
+        home,
+        &config,
+        provider,
+        tools,
+        verifier,
+        verify_settings,
+        run_meta,
+        plan,
+        store,
+        bus,
+        budget,
+        ledger,
         started_at,
     )
     .await
+}
+
+fn build_run_verifier(
+    args: &RunArgs,
+    config: &AppConfig,
+    home: &Path,
+    provider: Arc<dyn crate::provider::Provider>,
+) -> Arc<dyn Verifier> {
+    let mut composite = CompositeVerifier::new(args.verify);
+    if matches!(args.verify, VerifyMode::Auto | VerifyMode::Llm) {
+        let llm = LlmVerifier::new(
+            provider,
+            config.provider.label(),
+            config.model.clone(),
+            home.to_path_buf(),
+        );
+        composite = composite.with_llm(Arc::new(llm));
+    }
+    Arc::new(composite)
 }
 
 type RunSettings = (AppConfig, VerifyCommandPolicy, std::path::PathBuf);
@@ -163,6 +210,8 @@ async fn execute_run_and_finalize(
     config: &AppConfig,
     provider: Arc<dyn crate::provider::Provider>,
     tools: Arc<ToolRegistry>,
+    verifier: Arc<dyn Verifier>,
+    verify_settings: VerifySettings,
     run_meta: RunMeta,
     plan: Plan,
     store: SharedRunStore,
@@ -191,7 +240,9 @@ async fn execute_run_and_finalize(
         bus.clone(),
         ledger,
         args.keep_worktrees,
-    );
+    )
+    .with_verifier(verifier)
+    .with_verify_settings(verify_settings);
     let cancel = CancellationToken::new();
     let signal_token = cancel.clone();
     let signal_task = tokio::spawn(async move {
@@ -242,6 +293,13 @@ fn validate_run_cli(args: &RunArgs) -> AppResult<()> {
             "--max-attempts 必须在 1～4 之间，当前为 {}",
             args.max_attempts
         )));
+    }
+    for command in &args.verify_commands {
+        validate_command_safety(command).map_err(|reason| {
+            AppError::msg(format!(
+                "--verify-command `{command}` 未通过安全校验：{reason}"
+            ))
+        })?;
     }
     Ok(())
 }
@@ -506,6 +564,15 @@ fn format_run_output(summary: &RunSummary) -> String {
             task.branch.as_deref().unwrap_or("-"),
             task.tokens_used
         ));
+        if let Some(verification) = &task.verification {
+            output.push_str(&format!(
+                "    校验：{}（verifier={}，degraded={}）— {}\n",
+                verification.verdict_label(),
+                verification.verifier,
+                if verification.degraded { "是" } else { "否" },
+                verification.summary
+            ));
+        }
         if let Some(error) = &task.error {
             output.push_str(&format!("    错误：{} - {}\n", error.code, error.message));
         }
@@ -517,7 +584,7 @@ fn format_run_output(summary: &RunSummary) -> String {
     if let Some(path) = &summary.patches_dir {
         output.push_str(&format!("- 补丁目录：{path}\n"));
     }
-    output.push_str("\n说明：M1.2 支持多 Worker 并发（--agents N）；不自动合并到用户分支；校验仍为 diff-only 简化记录（degraded），独立 Verifier 与返工将在 M1.3 实现。\n");
+    output.push_str("\n说明：M1.3 支持多 Worker 并发（--agents N）与独立 Verifier（命令 / 只读 LLM / Composite），校验失败会在同一 worktree/分支/会话内携带反馈自动返工；不自动合并到用户分支。\n");
     output
 }
 

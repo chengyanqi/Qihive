@@ -6,7 +6,7 @@
 
 use std::path::Path;
 use std::process::{ExitStatus, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -278,6 +278,104 @@ fn spawn_shell(root: &Path, command_text: &str) -> std::io::Result<Child> {
         shell.args(["-c", command_text]);
         configure_command(&mut shell, root);
         shell.spawn()
+    }
+}
+
+/// 非交互命令执行结果（供 Verifier / 集群内部命令复用同一套进程捕获与清洗逻辑）
+#[derive(Debug, Clone, Default)]
+pub struct ShellCommandResult {
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
+    pub timed_out: bool,
+    pub cancelled: bool,
+    pub duration_ms: u64,
+}
+
+/// 在指定工作目录执行一条命令并返回结构化结果（不经过 `run_shell` 工具与交互确认）。
+///
+/// - 复用与 `run_shell` 相同的 Shell 选择、敏感环境变量清洗、UTF-8 输出处理与超时/取消逻辑；
+/// - 启动 Shell 失败时返回 `Err(中文原因)`，由调用方归类为校验基础设施错误；
+/// - 超时/取消返回 `Ok`，通过 `timed_out`/`cancelled` 字段区分。
+pub async fn run_command_capture(
+    root: &Path,
+    command_text: &str,
+    timeout_secs: u64,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<ShellCommandResult, String> {
+    let started = Instant::now();
+    if cancel.is_cancelled() {
+        return Ok(ShellCommandResult {
+            cancelled: true,
+            duration_ms: 0,
+            ..ShellCommandResult::default()
+        });
+    }
+    let mut child = spawn_shell(root, command_text)
+        .map_err(|err| format!("启动 Shell 失败（{}）：{err}", root.display()))?;
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| "无法捕获子进程 stdout".to_string())?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| "无法捕获子进程 stderr".to_string())?;
+    let stdout_task = tokio::spawn(read_limited(stdout_pipe, MAX_CAPTURE_BYTES));
+    let stderr_task = tokio::spawn(read_limited(stderr_pipe, MAX_CAPTURE_BYTES));
+
+    let outcome = wait_with_limits(&mut child, timeout_secs.max(1), cancel).await;
+    match outcome {
+        WaitOutcome::Exited(Ok(status)) => {
+            let stdout = collect_reader(stdout_task).await;
+            let stderr = collect_reader(stderr_task).await;
+            Ok(ShellCommandResult {
+                exit_code: status.code(),
+                stdout: stdout.text,
+                stderr: stderr.text,
+                stdout_truncated: stdout.truncated,
+                stderr_truncated: stderr.truncated,
+                timed_out: false,
+                cancelled: false,
+                duration_ms: started.elapsed().as_millis() as u64,
+            })
+        }
+        WaitOutcome::Exited(Err(err)) => {
+            let _ = child.kill().await;
+            Err(format!("等待 Shell 进程失败：{err}"))
+        }
+        WaitOutcome::TimedOut => {
+            terminate(&mut child).await;
+            let stdout = collect_reader(stdout_task).await;
+            let stderr = collect_reader(stderr_task).await;
+            Ok(ShellCommandResult {
+                exit_code: None,
+                stdout: stdout.text,
+                stderr: stderr.text,
+                stdout_truncated: stdout.truncated,
+                stderr_truncated: stderr.truncated,
+                timed_out: true,
+                cancelled: false,
+                duration_ms: started.elapsed().as_millis() as u64,
+            })
+        }
+        WaitOutcome::Cancelled => {
+            terminate(&mut child).await;
+            let stdout = collect_reader(stdout_task).await;
+            let stderr = collect_reader(stderr_task).await;
+            Ok(ShellCommandResult {
+                exit_code: None,
+                stdout: stdout.text,
+                stderr: stderr.text,
+                stdout_truncated: stdout.truncated,
+                stderr_truncated: stderr.truncated,
+                timed_out: false,
+                cancelled: true,
+                duration_ms: started.elapsed().as_millis() as u64,
+            })
+        }
     }
 }
 
