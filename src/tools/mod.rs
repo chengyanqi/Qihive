@@ -22,6 +22,10 @@ pub struct ToolContext {
     pub root: PathBuf,
     /// 取消令牌（Ctrl+C / Esc 时触发）
     pub cancel: CancellationToken,
+    /// 可选的输出落盘存储（M2.0 基础；集群/单 Agent 可按需注入）
+    pub spill: Option<std::sync::Arc<crate::context::OutputSpillStore>>,
+    /// 可选的审计日志写入器（M2.0 基础）
+    pub audit: Option<std::sync::Arc<crate::security::AuditLogger>>,
 }
 
 impl ToolContext {
@@ -29,7 +33,24 @@ impl ToolContext {
     pub fn new(root: impl Into<PathBuf>, cancel: CancellationToken) -> Self {
         let raw = root.into();
         let root = raw.canonicalize().unwrap_or(raw);
-        Self { root, cancel }
+        Self {
+            root,
+            cancel,
+            spill: None,
+            audit: None,
+        }
+    }
+
+    /// 注入输出落盘存储
+    pub fn with_spill(mut self, spill: std::sync::Arc<crate::context::OutputSpillStore>) -> Self {
+        self.spill = Some(spill);
+        self
+    }
+
+    /// 注入审计日志写入器
+    pub fn with_audit(mut self, audit: std::sync::Arc<crate::security::AuditLogger>) -> Self {
+        self.audit = Some(audit);
+        self
     }
 }
 

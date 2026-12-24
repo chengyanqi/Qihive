@@ -18,6 +18,7 @@ use super::planner::{PlanError, PlannerObserver};
 use super::store::{RunStore, SharedRunStore};
 use crate::error::{AppError, AppResult};
 use crate::event::{AgentEvent, EventSink};
+use crate::security::AuditLogger;
 use crate::util::{format_utc, now_unix};
 
 /// 广播通道容量（慢消费者会收到 Lagged，由上层从 RunStore 重放补偿）
@@ -29,6 +30,7 @@ pub struct ClusterEventBus {
     store: Option<SharedRunStore>,
     standalone_seq: AtomicU64,
     persist_error: Mutex<Option<String>>,
+    audit: Option<Arc<AuditLogger>>,
 }
 
 impl ClusterEventBus {
@@ -40,7 +42,14 @@ impl ClusterEventBus {
             store,
             standalone_seq: AtomicU64::new(1),
             persist_error: Mutex::new(None),
+            audit: None,
         }
+    }
+
+    /// 绑定审计日志写入器：ShellAudit 等事件会同步写入 audit.jsonl（失败不影响事件流）
+    pub fn with_audit(mut self, audit: Arc<AuditLogger>) -> Self {
+        self.audit = Some(audit);
+        self
     }
 
     /// 订阅广播事件
@@ -61,6 +70,18 @@ impl ClusterEventBus {
                 event,
             },
         };
+        if let (
+            Some(audit),
+            ClusterEvent::ShellAudit {
+                command,
+                allowed,
+                reason,
+            },
+        ) = (&self.audit, &sequenced.event)
+        {
+            let _ =
+                audit.record_shell(None, None, command, *allowed, reason.as_deref(), None, None);
+        }
         let shared = Arc::new(sequenced);
         let _ = self.sender.send(shared.clone());
         Ok(shared)
@@ -311,6 +332,14 @@ impl PlannerObserver for BusPlannerObserver {
 /// 将事件总线绑定到 RunStore（M1.1+ 的便捷构造函数）
 pub fn shared_bus(store: SharedRunStore) -> Arc<ClusterEventBus> {
     Arc::new(ClusterEventBus::new(Some(store)))
+}
+
+/// 绑定 RunStore 与审计日志的事件总线（M2.0）
+pub fn shared_bus_with_audit(
+    store: SharedRunStore,
+    audit: Arc<AuditLogger>,
+) -> Arc<ClusterEventBus> {
+    Arc::new(ClusterEventBus::new(Some(store)).with_audit(audit))
 }
 
 /// 构造空总线（测试用）

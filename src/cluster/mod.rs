@@ -28,8 +28,9 @@ pub use budget::{
 };
 pub use dag::{scopes_overlap, Dag, DagError, ScopeConflict, DEFAULT_MAX_DEPTH};
 pub use event::{
-    accounting_events, emit_accounting_events, ensure_no_persist_error, shared_bus, standalone_bus,
-    BusPlannerObserver, ClusterEventBus, WorkerEventSink, EVENT_BUS_CAPACITY,
+    accounting_events, emit_accounting_events, ensure_no_persist_error, shared_bus,
+    shared_bus_with_audit, standalone_bus, BusPlannerObserver, ClusterEventBus, WorkerEventSink,
+    EVENT_BUS_CAPACITY,
 };
 pub use integration::{integrate_run, integration_branch_name};
 pub use model::*;
@@ -38,7 +39,7 @@ pub use scheduler::{DagSchedule, DagScheduler, ScheduleError, TaskCancelRegistry
 pub use shell_policy::{
     build_worker_shell_policy, build_worker_tool_registry, GuardedShellTool, WorkerShellPolicy,
 };
-pub use store::{run_dir, runs_dir, RunStore, SharedRunStore};
+pub use store::{run_dir, runs_dir, HeartbeatInfo, RunStore, SharedRunStore};
 pub use verifier::{
     resolve_verify_commands, submit_verification_schema, CommandOutcome, CommandVerifier,
     CompositeVerifier, LlmVerifier, VerificationContext, Verifier, VerifyMode, VerifySettings,

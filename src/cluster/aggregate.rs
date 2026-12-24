@@ -45,6 +45,9 @@ pub fn build_run_summary(
         integration_branch: None,
         report_path,
         patches_dir,
+        cost_micros: None,
+        metrics_path: None,
+        sandbox_backend: None,
     }
 }
 

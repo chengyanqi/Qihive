@@ -11,10 +11,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use fs2::FileExt;
+use serde::{Deserialize, Serialize};
 
 use super::model::{
-    ClusterEvent, Plan, RunId, RunSnapshot, RunSummary, SequencedClusterEvent, TaskSnapshot,
-    VerificationResult,
+    ClusterEvent, FsyncPolicy, Plan, RunId, RunSnapshot, RunSummary, SequencedClusterEvent,
+    TaskSnapshot, VerificationResult,
 };
 use crate::error::{AppError, AppResult};
 use crate::util::{format_utc, now_unix};
@@ -34,6 +35,18 @@ pub fn run_dir(home_dir: &Path, run_id: &str) -> PathBuf {
     runs_dir(home_dir).join(run_id)
 }
 
+/// 心跳信息（`<run-dir>/heartbeat.json`，用于观察 Run 是否仍活跃）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeartbeatInfo {
+    pub run_id: String,
+    pub pid: u32,
+    pub updated_at: String,
+    pub updated_at_unix: u64,
+    /// 当前活跃任务数（可选，M2.0 先写 0）
+    #[serde(default)]
+    pub active_tasks: u32,
+}
+
 /// 单个 Run 的持久化管理器（持有独占锁）
 #[derive(Debug)]
 pub struct RunStore {
@@ -43,6 +56,7 @@ pub struct RunStore {
     lock_file: File,
     event_file: File,
     next_seq: u64,
+    events_fsync: FsyncPolicy,
 }
 
 impl RunStore {
@@ -89,6 +103,7 @@ impl RunStore {
             lock_file,
             event_file,
             next_seq: 1,
+            events_fsync: FsyncPolicy::default(),
         };
         if let Err(err) = store.save_run(snapshot) {
             let dir = store.run_dir.clone();
@@ -129,7 +144,29 @@ impl RunStore {
             lock_file,
             event_file,
             next_seq,
+            events_fsync: FsyncPolicy::default(),
         })
+    }
+
+    /// 设置事件持久化 fsync 策略（M2.0）
+    pub fn set_events_fsync(&mut self, policy: FsyncPolicy) {
+        self.events_fsync = policy;
+    }
+
+    /// 当前事件持久化 fsync 策略
+    pub fn events_fsync(&self) -> FsyncPolicy {
+        self.events_fsync
+    }
+
+    /// 心跳文件路径：`<run-dir>/heartbeat.json`
+    pub fn heartbeat_path(&self) -> PathBuf {
+        self.run_dir.join("heartbeat.json")
+    }
+
+    /// 写入心跳文件（原子替换）
+    pub fn write_heartbeat(&self, info: &HeartbeatInfo) -> AppResult<()> {
+        let json = serde_json::to_string_pretty(info)?;
+        write_atomic(&self.heartbeat_path(), json.as_bytes())
     }
 
     /// QIHIVE_HOME 根目录
@@ -373,7 +410,14 @@ impl RunStore {
             .event_file
             .write_all(line.as_bytes())
             .and_then(|_| self.event_file.write_all(b"\n"))
-            .and_then(|_| self.event_file.flush());
+            .and_then(|_| self.event_file.flush())
+            .and_then(|_| {
+                if self.events_fsync.should_sync(event) {
+                    self.event_file.sync_data()
+                } else {
+                    Ok(())
+                }
+            });
         write_result.map_err(|err| {
             AppError::msg(format!(
                 "写入事件日志失败（{}）：{err}",

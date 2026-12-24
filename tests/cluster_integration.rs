@@ -118,6 +118,10 @@ fn completed_snapshot(run_id: &str, task_id: &str, commit: String) -> TaskSnapsh
         last_verification: None,
         error: None,
         updated_at: "t0".into(),
+        context_checkpoints: Vec::new(),
+        output_count: 0,
+        model_fallbacks: Vec::new(),
+        scope_leases: Vec::new(),
     }
 }
 

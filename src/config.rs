@@ -9,8 +9,12 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::cli::Cli;
+use crate::cluster::FsyncPolicy;
+use crate::context::{ModelProfile, ModelProfileConfig, ModelProfileRegistry};
 use crate::error::{AppError, AppResult};
-use crate::provider::ProviderKind;
+use crate::observability::{ObservabilityConfig, ObservabilitySection};
+use crate::provider::{ProviderKind, ProviderRuntimeOptions};
+use crate::security::{AuditConfig, AuditSection};
 use crate::util::{parse_bool, validate_session_id};
 
 /// 默认系统提示词
@@ -43,6 +47,162 @@ pub struct FileConfig {
     pub max_tokens: Option<u64>,
     pub max_output_tokens: Option<u32>,
     pub system_prompt: Option<String>,
+    /// 模型档案（M2.0）：`[models.<name>]`
+    pub models: HashMap<String, ModelProfileConfig>,
+    /// Provider 传输运行配置（M2.0）：`[provider_runtime]`
+    /// 说明：顶层 `provider` 已是协议字符串，无法同时作为 TOML 表名，因此运行配置段命名为 `provider_runtime`
+    pub provider_runtime: Option<ProviderRuntimeSection>,
+    /// 持久化与取消可靠性配置（M2.0）：`[durability]`
+    pub durability: Option<DurabilitySection>,
+    /// 审计配置（M2.0）：`[audit]`
+    pub audit: Option<AuditSection>,
+    /// 可观测性配置（M2.0）：`[observability]`
+    pub observability: Option<ObservabilitySection>,
+}
+
+/// `[provider_runtime]` 配置段（M2.0）
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProviderRuntimeSection {
+    pub max_concurrency: Option<u32>,
+    pub queue_timeout_secs: Option<u64>,
+    pub stream_idle_timeout_secs: Option<u64>,
+    pub default_rpm: Option<u32>,
+    pub default_tpm: Option<u64>,
+}
+
+/// 合并后的 Provider 运行配置
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderRuntimeConfig {
+    pub max_concurrency: u32,
+    pub queue_timeout_secs: u64,
+    pub stream_idle_timeout_secs: u64,
+    pub default_rpm: u32,
+    pub default_tpm: u64,
+}
+
+impl Default for ProviderRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrency: 8,
+            queue_timeout_secs: 300,
+            stream_idle_timeout_secs: crate::provider::DEFAULT_STREAM_IDLE_TIMEOUT_SECS,
+            default_rpm: 0,
+            default_tpm: 0,
+        }
+    }
+}
+
+impl ProviderRuntimeSection {
+    /// 解析并校验配置
+    pub fn resolve(&self) -> AppResult<ProviderRuntimeConfig> {
+        let mut config = ProviderRuntimeConfig::default();
+        if let Some(value) = self.max_concurrency {
+            validate_max_concurrency(value)?;
+            config.max_concurrency = value;
+        }
+        if let Some(value) = self.queue_timeout_secs {
+            if value == 0 || value > 86_400 {
+                return Err(AppError::msg(format!(
+                    "provider_runtime.queue_timeout_secs 必须在 1～86400 之间，当前为 {value}"
+                )));
+            }
+            config.queue_timeout_secs = value;
+        }
+        if let Some(value) = self.stream_idle_timeout_secs {
+            validate_stream_idle_timeout(value)?;
+            config.stream_idle_timeout_secs = value;
+        }
+        if let Some(value) = self.default_rpm {
+            config.default_rpm = value;
+        }
+        if let Some(value) = self.default_tpm {
+            config.default_tpm = value;
+        }
+        Ok(config)
+    }
+}
+
+/// `[durability]` 配置段（M2.0）
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DurabilitySection {
+    pub events_fsync: Option<FsyncPolicy>,
+    pub cancel_grace_ms: Option<u64>,
+    pub heartbeat_interval_secs: Option<u64>,
+}
+
+/// 合并后的持久化可靠性配置
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DurabilityConfig {
+    pub events_fsync: FsyncPolicy,
+    pub cancel_grace_ms: u64,
+    pub heartbeat_interval_secs: u64,
+}
+
+impl Default for DurabilityConfig {
+    fn default() -> Self {
+        Self {
+            events_fsync: FsyncPolicy::Critical,
+            cancel_grace_ms: 5_000,
+            heartbeat_interval_secs: 5,
+        }
+    }
+}
+
+impl DurabilitySection {
+    /// 解析并校验配置
+    pub fn resolve(&self) -> AppResult<DurabilityConfig> {
+        let mut config = DurabilityConfig::default();
+        if let Some(policy) = self.events_fsync {
+            config.events_fsync = policy;
+        }
+        if let Some(value) = self.cancel_grace_ms {
+            validate_cancel_grace_ms(value)?;
+            config.cancel_grace_ms = value;
+        }
+        if let Some(value) = self.heartbeat_interval_secs {
+            validate_heartbeat_interval(value)?;
+            config.heartbeat_interval_secs = value;
+        }
+        Ok(config)
+    }
+}
+
+fn validate_max_concurrency(value: u32) -> AppResult<()> {
+    if value == 0 || value > 64 {
+        return Err(AppError::msg(format!(
+            "provider_runtime.max_concurrency 必须在 1～64 之间，当前为 {value}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_stream_idle_timeout(value: u64) -> AppResult<()> {
+    if value > 3_600 {
+        return Err(AppError::msg(format!(
+            "stream_idle_timeout_secs 必须在 0～3600 之间（0 表示关闭），当前为 {value}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_cancel_grace_ms(value: u64) -> AppResult<()> {
+    if value > 600_000 {
+        return Err(AppError::msg(format!(
+            "cancel_grace_ms 必须在 0～600000 之间，当前为 {value}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_heartbeat_interval(value: u64) -> AppResult<()> {
+    if value > 3_600 {
+        return Err(AppError::msg(format!(
+            "heartbeat_interval_secs 必须在 0～3600 之间（0 表示关闭），当前为 {value}"
+        )));
+    }
+    Ok(())
 }
 
 /// 合并后的完整运行配置
@@ -68,6 +228,30 @@ pub struct AppConfig {
     pub print: bool,
     pub list_sessions: bool,
     pub prompt: Vec<String>,
+    /// 模型档案注册表（M2.0）
+    pub models: ModelProfileRegistry,
+    /// Provider 运行配置（M2.0）
+    pub provider_runtime: ProviderRuntimeConfig,
+    /// 持久化与取消可靠性配置（M2.0）
+    pub durability: DurabilityConfig,
+    /// 审计配置（M2.0）
+    pub audit: AuditConfig,
+    /// 可观测性配置（M2.0）
+    pub observability: ObservabilityConfig,
+}
+
+impl AppConfig {
+    /// 解析指定模型的档案（未配置时按协议返回默认档案）
+    pub fn model_profile(&self, model: &str) -> ModelProfile {
+        self.models.resolve(model, self.provider)
+    }
+
+    /// 构造 Provider 传输选项（M2.0 流式空闲超时）
+    pub fn provider_runtime_options(&self) -> ProviderRuntimeOptions {
+        ProviderRuntimeOptions::from_idle_timeout_secs(
+            self.provider_runtime.stream_idle_timeout_secs,
+        )
+    }
 }
 
 /// 环境变量读取函数类型（便于测试注入）
@@ -176,6 +360,45 @@ pub fn resolve_config(
         validate_session_id(id)?;
     }
 
+    let models = ModelProfileRegistry::from_config(&file.models, provider)?;
+    let mut provider_runtime = file
+        .provider_runtime
+        .as_ref()
+        .map(ProviderRuntimeSection::resolve)
+        .transpose()?
+        .unwrap_or_default();
+    if let Some(value) = cli.stream_idle_timeout_secs {
+        validate_stream_idle_timeout(value)?;
+        provider_runtime.stream_idle_timeout_secs = value;
+    }
+    let mut durability = file
+        .durability
+        .as_ref()
+        .map(DurabilitySection::resolve)
+        .transpose()?
+        .unwrap_or_default();
+    if let Some(policy) = cli.events_fsync {
+        durability.events_fsync = policy;
+    }
+    if let Some(value) = cli.cancel_grace_ms {
+        validate_cancel_grace_ms(value)?;
+        durability.cancel_grace_ms = value;
+    }
+    if let Some(value) = cli.heartbeat_interval_secs {
+        validate_heartbeat_interval(value)?;
+        durability.heartbeat_interval_secs = value;
+    }
+    let audit = file
+        .audit
+        .as_ref()
+        .map(AuditSection::resolve)
+        .transpose()?
+        .unwrap_or_default();
+    let observability = file.observability.clone().unwrap_or_default().resolve(
+        env_non_empty(env, "QIHIVE_LOG"),
+        env_non_empty(env, "QIHIVE_LOG_FORMAT"),
+    )?;
+
     Ok(AppConfig {
         provider,
         model,
@@ -194,6 +417,11 @@ pub fn resolve_config(
         print: cli.print,
         list_sessions: cli.list_sessions,
         prompt: cli.prompt.clone(),
+        models,
+        provider_runtime,
+        durability,
+        audit,
+        observability,
     })
 }
 
@@ -400,6 +628,7 @@ mod tests {
             max_tokens: Some(700),
             max_output_tokens: Some(333),
             system_prompt: None,
+            ..FileConfig::default()
         };
         let cwd = std::env::temp_dir();
         let config = resolve_config(&cli, &env, &file, &cwd, &cwd).expect("配置应解析成功");
@@ -436,6 +665,7 @@ mod tests {
             max_tokens: Some(700),
             max_output_tokens: Some(333),
             system_prompt: Some("文件系统提示".into()),
+            ..FileConfig::default()
         };
         let cwd = std::env::temp_dir();
         let config = resolve_config(&cli, &env, &file, &cwd, &cwd).expect("配置应解析成功");
@@ -465,6 +695,7 @@ mod tests {
             max_tokens: None,
             max_output_tokens: None,
             system_prompt: None,
+            ..FileConfig::default()
         };
         let cwd = std::env::temp_dir();
         let config = resolve_config(&cli, &no_env, &file, &cwd, &cwd).expect("配置应解析成功");
@@ -582,5 +813,141 @@ mod tests {
         assert!(err.to_string().contains("配置文件格式错误"));
 
         assert!(load_file_config(&dir.path().join("missing.toml")).is_ok());
+    }
+
+    #[test]
+    fn test_load_m2_config_sections_and_model_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            r#"
+provider = "openai"
+model = "demo-model"
+max_turns = 10
+
+[models."demo-model"]
+provider = "openai"
+context_window = 64000
+max_output_tokens = 4096
+input_price_micros_per_mtok = 400000
+output_price_micros_per_mtok = "1.60"
+max_concurrency = 4
+tier = "standard"
+
+[provider_runtime]
+max_concurrency = 12
+queue_timeout_secs = 120
+stream_idle_timeout_secs = 45
+default_rpm = 60
+default_tpm = 100000
+
+[durability]
+events_fsync = "always"
+cancel_grace_ms = 1500
+heartbeat_interval_secs = 2
+
+[audit]
+enabled = true
+global_retention_days = 15
+hash_chain = true
+
+[observability]
+trace = "full"
+trace_max_events = 5000
+log_level = "info"
+log_format = "json"
+log_retention_days = 7
+"#,
+        )
+        .unwrap();
+        let file = load_file_config(&path).expect("M2.0 配置应可解析");
+        let cli = parse_cli(&["--cwd", dir.path().to_str().unwrap()]);
+        let env = env_from(&[("QIHIVE_LOG", "debug")]);
+        let config = resolve_config(&cli, &env, &file, dir.path(), dir.path()).unwrap();
+        let profile = config.model_profile("demo-model");
+        assert_eq!(profile.context_window, 64_000);
+        assert_eq!(profile.input_price_micros_per_mtok, Some(400_000));
+        assert_eq!(profile.output_price_micros_per_mtok, Some(1_600_000));
+        assert_eq!(profile.max_concurrency, Some(4));
+        assert_eq!(config.provider_runtime.max_concurrency, 12);
+        assert_eq!(config.provider_runtime.stream_idle_timeout_secs, 45);
+        assert_eq!(config.provider_runtime.default_rpm, 60);
+        assert_eq!(config.durability.events_fsync, FsyncPolicy::Always);
+        assert_eq!(config.durability.cancel_grace_ms, 1500);
+        assert_eq!(config.durability.heartbeat_interval_secs, 2);
+        assert!(config.audit.enabled);
+        assert_eq!(config.audit.global_retention_days, 15);
+        assert!(config.audit.hash_chain);
+        assert_eq!(config.observability.trace.as_str(), "full");
+        assert_eq!(config.observability.trace_max_events, 5000);
+        assert_eq!(config.observability.log_level, "debug");
+        assert_eq!(config.observability.log_format.as_str(), "json");
+        assert_eq!(config.observability.log_retention_days, 7);
+        let options = config.provider_runtime_options();
+        assert_eq!(
+            options.stream_idle_timeout,
+            Some(std::time::Duration::from_secs(45))
+        );
+    }
+
+    #[test]
+    fn test_m2_cli_overrides_and_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = parse_cli(&[
+            "--cwd",
+            dir.path().to_str().unwrap(),
+            "--stream-idle-timeout-secs",
+            "0",
+            "--events-fsync",
+            "never",
+            "--cancel-grace-ms",
+            "0",
+            "--heartbeat-interval-secs",
+            "0",
+        ]);
+        let config = resolve_config(
+            &cli,
+            &no_env,
+            &FileConfig::default(),
+            dir.path(),
+            dir.path(),
+        )
+        .unwrap();
+        assert_eq!(config.provider_runtime.stream_idle_timeout_secs, 0);
+        assert_eq!(config.durability.events_fsync, FsyncPolicy::Never);
+        assert_eq!(config.durability.cancel_grace_ms, 0);
+        assert_eq!(config.durability.heartbeat_interval_secs, 0);
+        assert!(config
+            .provider_runtime_options()
+            .stream_idle_timeout
+            .is_none());
+
+        let bad_cli = parse_cli(&["--stream-idle-timeout-secs", "99999"]);
+        let err = resolve_config(
+            &bad_cli,
+            &no_env,
+            &FileConfig::default(),
+            dir.path(),
+            dir.path(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("stream_idle_timeout_secs"));
+
+        let bad_file = toml::from_str::<FileConfig>(
+            r#"
+[models."bad"]
+context_window = 100
+max_output_tokens = 200
+"#,
+        )
+        .unwrap();
+        let err = resolve_config(&parse_cli(&[]), &no_env, &bad_file, dir.path(), dir.path())
+            .unwrap_err();
+        assert!(err.to_string().contains("max_output_tokens"));
+
+        let bad_toml =
+            toml::from_str::<FileConfig>("[provider_runtime]\nunknown = 1\n").unwrap_err();
+        assert!(bad_toml.to_string().contains("unknown"));
     }
 }

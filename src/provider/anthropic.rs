@@ -4,13 +4,15 @@
 //! `message_delta` 中的 token 用量，以及 `message_stop` 与 `error` 事件。
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use reqwest::Client;
 use serde_json::{json, Value};
 
+use super::routing::DEFAULT_STREAM_IDLE_TIMEOUT_SECS;
 use super::sse::SseFrame;
 use super::transport::{stream_sse, SseDecoder, TransportConfig};
-use super::types::{ChatMessage, ChatRequest, ProviderKind, Role, StreamEvent};
+use super::types::{ChatMessage, ChatRequest, ModelErrorClass, ProviderKind, Role, StreamEvent};
 use super::{Provider, ProviderStream};
 
 /// 计算 Anthropic Messages API 的完整端点地址
@@ -135,8 +137,11 @@ fn parse_tool_input(arguments: &str) -> Value {
 #[derive(Debug, Default)]
 pub struct AnthropicDecoder {
     blocks: BTreeMap<usize, PendingToolUse>,
+    /// 未命中缓存的输入 token（Anthropic 原始 input_tokens）
     input_tokens: u64,
     output_tokens: u64,
+    cached_input_tokens: u64,
+    cache_creation_input_tokens: u64,
     usage_seen: bool,
     stop_reason: Option<String>,
     done: bool,
@@ -185,15 +190,32 @@ impl AnthropicDecoder {
         let Some(usage) = value.get("message").and_then(|item| item.get("usage")) else {
             return;
         };
-        self.input_tokens = usage
-            .get("input_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(self.input_tokens);
-        self.output_tokens = usage
-            .get("output_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(self.output_tokens);
+        self.read_usage_fields(usage);
         self.usage_seen = true;
+    }
+
+    fn read_usage_fields(&mut self, usage: &Value) {
+        if let Some(input) = usage.get("input_tokens").and_then(Value::as_u64) {
+            self.input_tokens = input;
+        }
+        if let Some(output) = usage.get("output_tokens").and_then(Value::as_u64) {
+            self.output_tokens = output;
+        }
+        if let Some(cached) = usage.get("cache_read_input_tokens").and_then(Value::as_u64) {
+            self.cached_input_tokens = cached;
+        }
+        if let Some(creation) = usage
+            .get("cache_creation_input_tokens")
+            .and_then(Value::as_u64)
+        {
+            self.cache_creation_input_tokens = creation;
+        }
+    }
+
+    fn total_input_tokens(&self) -> u64 {
+        self.input_tokens
+            .saturating_add(self.cached_input_tokens)
+            .saturating_add(self.cache_creation_input_tokens)
     }
 
     fn read_block_start(&mut self, value: &Value) -> Vec<StreamEvent> {
@@ -310,14 +332,8 @@ impl AnthropicDecoder {
             self.stop_reason = Some(reason.to_string());
         }
         if let Some(usage) = value.get("usage") {
-            if let Some(output) = usage.get("output_tokens").and_then(Value::as_u64) {
-                self.output_tokens = output;
-                self.usage_seen = true;
-            }
-            if let Some(input) = usage.get("input_tokens").and_then(Value::as_u64) {
-                self.input_tokens = input;
-                self.usage_seen = true;
-            }
+            self.read_usage_fields(usage);
+            self.usage_seen = true;
         }
     }
 
@@ -335,9 +351,21 @@ impl AnthropicDecoder {
         let retryable = kind.contains("overloaded")
             || kind.contains("api_error")
             || kind.contains("rate_limit");
+        let error_class = if kind.contains("rate_limit") {
+            ModelErrorClass::RateLimit
+        } else if kind.contains("overloaded") || kind.contains("api_error") {
+            ModelErrorClass::ServerError
+        } else if kind.contains("authentication") || kind.contains("permission") {
+            ModelErrorClass::Auth
+        } else if kind.contains("not_found") {
+            ModelErrorClass::ModelNotFound
+        } else {
+            ModelErrorClass::classify_message(detail)
+        };
         vec![StreamEvent::Error {
             message: format!("Anthropic 接口返回错误（{kind}）：{detail}"),
             retryable,
+            error_class: Some(error_class),
         }]
     }
 
@@ -367,8 +395,10 @@ impl AnthropicDecoder {
         }
         if self.usage_seen {
             events.push(StreamEvent::Usage {
-                input_tokens: self.input_tokens,
+                input_tokens: self.total_input_tokens(),
                 output_tokens: self.output_tokens,
+                cached_input_tokens: self.cached_input_tokens,
+                cache_creation_input_tokens: self.cache_creation_input_tokens,
             });
         }
         events.push(StreamEvent::Done {
@@ -404,6 +434,7 @@ impl SseDecoder for AnthropicDecoder {
                         crate::util::truncate_chars(data, 200)
                     ),
                     retryable: false,
+                    error_class: Some(ModelErrorClass::Other),
                 }]
             }
         }
@@ -420,6 +451,7 @@ pub struct AnthropicProvider {
     base_url: String,
     api_key: String,
     model: String,
+    stream_idle_timeout: Option<Duration>,
 }
 
 impl AnthropicProvider {
@@ -435,7 +467,14 @@ impl AnthropicProvider {
             base_url: base_url.into(),
             api_key: api_key.into(),
             model: model.into(),
+            stream_idle_timeout: Some(Duration::from_secs(DEFAULT_STREAM_IDLE_TIMEOUT_SECS)),
         }
+    }
+
+    /// 设置流式读取空闲超时（None 表示关闭）
+    pub fn with_stream_idle_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.stream_idle_timeout = timeout;
+        self
     }
 }
 
@@ -455,7 +494,8 @@ impl Provider for AnthropicProvider {
             ("x-api-key".to_string(), self.api_key.clone()),
             ("anthropic-version".to_string(), "2023-06-01".to_string()),
         ];
-        let config = TransportConfig::new("Anthropic 接口", url, headers, body);
+        let mut config = TransportConfig::new("Anthropic 接口", url, headers, body);
+        config.stream_idle_timeout = self.stream_idle_timeout;
         stream_sse(self.client.clone(), config, AnthropicDecoder::new)
     }
 }
@@ -521,7 +561,9 @@ mod tests {
             events[5],
             StreamEvent::Usage {
                 input_tokens: 20,
-                output_tokens: 15
+                output_tokens: 15,
+                cached_input_tokens: 0,
+                cache_creation_input_tokens: 0,
             }
         );
         assert_eq!(
@@ -542,7 +584,7 @@ mod tests {
             r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
         );
         assert!(
-            matches!(&events[0], StreamEvent::Error { message, retryable: true } if message.contains("Anthropic 接口返回错误") && message.contains("overloaded_error"))
+            matches!(&events[0], StreamEvent::Error { message, retryable: true, error_class: Some(ModelErrorClass::ServerError) } if message.contains("Anthropic 接口返回错误") && message.contains("overloaded_error"))
         );
         assert!(decoder.finish().is_empty());
     }
@@ -598,5 +640,32 @@ mod tests {
             endpoint_url("https://api.anthropic.com/v1/"),
             "https://api.anthropic.com/v1/messages"
         );
+    }
+
+    #[test]
+    fn test_anthropic_decoder_normalizes_cached_tokens() {
+        let mut decoder = AnthropicDecoder::new();
+        let mut events = Vec::new();
+        events.extend(feed(
+            &mut decoder,
+            "message_start",
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":20,"cache_read_input_tokens":100,"cache_creation_input_tokens":30,"output_tokens":1}}}"#,
+        ));
+        events.extend(feed(
+            &mut decoder,
+            "message_delta",
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":15}}"#,
+        ));
+        events.extend(feed(
+            &mut decoder,
+            "message_stop",
+            r#"{"type":"message_stop"}"#,
+        ));
+        assert!(events.contains(&StreamEvent::Usage {
+            input_tokens: 150,
+            output_tokens: 15,
+            cached_input_tokens: 100,
+            cache_creation_input_tokens: 30,
+        }));
     }
 }

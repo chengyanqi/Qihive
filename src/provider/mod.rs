@@ -3,13 +3,15 @@
 
 pub mod anthropic;
 pub mod openai;
+pub mod routing;
 pub mod sse;
 pub mod transport;
 pub mod types;
 
+pub use routing::{ProviderRuntimeOptions, RouterMode, DEFAULT_STREAM_IDLE_TIMEOUT_SECS};
 pub use types::{
-    ChatMessage, ChatRequest, ProviderKind, Role, StreamEvent, ToolCall, ToolChoice,
-    ToolDefinition, Usage,
+    ChatMessage, ChatRequest, ModelErrorClass, ProviderKind, Role, StreamEvent, ToolCall,
+    ToolChoice, ToolDefinition, Usage,
 };
 
 use std::pin::Pin;
@@ -44,7 +46,7 @@ pub fn build_http_client() -> Result<Client, String> {
         .map_err(|err| format!("初始化 HTTP 客户端失败：{err}"))
 }
 
-/// 按协议类型创建 Provider 实例
+/// 按协议类型创建 Provider 实例（默认传输选项：流式空闲超时 90 秒）
 pub fn create_provider(
     client: Client,
     kind: ProviderKind,
@@ -52,12 +54,33 @@ pub fn create_provider(
     api_key: &str,
     model: &str,
 ) -> Arc<dyn Provider> {
+    create_provider_with_options(
+        client,
+        kind,
+        base_url,
+        api_key,
+        model,
+        ProviderRuntimeOptions::default(),
+    )
+}
+
+/// 按协议类型创建带传输选项的 Provider 实例
+pub fn create_provider_with_options(
+    client: Client,
+    kind: ProviderKind,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    options: ProviderRuntimeOptions,
+) -> Arc<dyn Provider> {
     match kind {
-        ProviderKind::OpenAi => Arc::new(openai::OpenAiProvider::new(
-            client, base_url, api_key, model,
-        )),
-        ProviderKind::Anthropic => Arc::new(anthropic::AnthropicProvider::new(
-            client, base_url, api_key, model,
-        )),
+        ProviderKind::OpenAi => Arc::new(
+            openai::OpenAiProvider::new(client, base_url, api_key, model)
+                .with_stream_idle_timeout(options.stream_idle_timeout),
+        ),
+        ProviderKind::Anthropic => Arc::new(
+            anthropic::AnthropicProvider::new(client, base_url, api_key, model)
+                .with_stream_idle_timeout(options.stream_idle_timeout),
+        ),
     }
 }

@@ -3,13 +3,17 @@
 //! 支持解析 `delta.content`、`delta.tool_calls` 增量聚合、末尾 `usage` 与 `[DONE]`。
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use reqwest::Client;
 use serde_json::{json, Map, Value};
 
+use super::routing::DEFAULT_STREAM_IDLE_TIMEOUT_SECS;
 use super::sse::SseFrame;
 use super::transport::{stream_sse, SseDecoder, TransportConfig};
-use super::types::{ChatMessage, ChatRequest, ProviderKind, Role, StreamEvent, ToolCall, Usage};
+use super::types::{
+    ChatMessage, ChatRequest, ModelErrorClass, ProviderKind, Role, StreamEvent, ToolCall, Usage,
+};
 use super::{Provider, ProviderStream};
 
 /// 计算 OpenAI 兼容接口的完整端点地址
@@ -132,9 +136,11 @@ impl OpenAiDecoder {
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .unwrap_or_else(|| error.to_string());
+            let error_class = ModelErrorClass::classify_message(&detail);
             events.push(StreamEvent::Error {
                 message: format!("OpenAI 兼容接口返回错误：{detail}"),
                 retryable: false,
+                error_class: Some(error_class),
             });
             return events;
         }
@@ -161,9 +167,21 @@ impl OpenAiDecoder {
             .or_else(|| usage.get("output_tokens"))
             .and_then(Value::as_u64)
             .unwrap_or(0);
+        let cached = usage
+            .pointer("/prompt_tokens_details/cached_tokens")
+            .or_else(|| usage.pointer("/input_tokens_details/cached_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .min(input);
+        let cache_creation = usage
+            .pointer("/prompt_tokens_details/cache_creation_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
         self.usage = Usage {
             input_tokens: input,
             output_tokens: output,
+            cached_input_tokens: cached,
+            cache_creation_input_tokens: cache_creation,
         };
         self.usage_seen = true;
     }
@@ -262,6 +280,8 @@ impl OpenAiDecoder {
             events.push(StreamEvent::Usage {
                 input_tokens: self.usage.input_tokens,
                 output_tokens: self.usage.output_tokens,
+                cached_input_tokens: self.usage.cached_input_tokens,
+                cache_creation_input_tokens: self.usage.cache_creation_input_tokens,
             });
         }
         let stop_reason = self
@@ -295,6 +315,7 @@ impl SseDecoder for OpenAiDecoder {
                         crate::util::truncate_chars(data, 200)
                     ),
                     retryable: false,
+                    error_class: Some(ModelErrorClass::Other),
                 }]
             }
         }
@@ -311,6 +332,7 @@ pub struct OpenAiProvider {
     base_url: String,
     api_key: String,
     model: String,
+    stream_idle_timeout: Option<Duration>,
 }
 
 impl OpenAiProvider {
@@ -326,7 +348,14 @@ impl OpenAiProvider {
             base_url: base_url.into(),
             api_key: api_key.into(),
             model: model.into(),
+            stream_idle_timeout: Some(Duration::from_secs(DEFAULT_STREAM_IDLE_TIMEOUT_SECS)),
         }
+    }
+
+    /// 设置流式读取空闲超时（None 表示关闭）
+    pub fn with_stream_idle_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.stream_idle_timeout = timeout;
+        self
     }
 }
 
@@ -346,7 +375,8 @@ impl Provider for OpenAiProvider {
             "authorization".to_string(),
             format!("Bearer {}", self.api_key),
         )];
-        let config = TransportConfig::new("OpenAI 兼容接口", url, headers, body);
+        let mut config = TransportConfig::new("OpenAI 兼容接口", url, headers, body);
+        config.stream_idle_timeout = self.stream_idle_timeout;
         stream_sse(self.client.clone(), config, OpenAiDecoder::new)
     }
 }
@@ -395,7 +425,9 @@ mod tests {
             events[4],
             StreamEvent::Usage {
                 input_tokens: 12,
-                output_tokens: 5
+                output_tokens: 5,
+                cached_input_tokens: 0,
+                cache_creation_input_tokens: 0,
             }
         );
         assert_eq!(
@@ -422,7 +454,7 @@ mod tests {
         let mut decoder = OpenAiDecoder::new();
         let events = feed(&mut decoder, r#"{"error":{"message":"invalid api key"}}"#);
         assert!(
-            matches!(&events[0], StreamEvent::Error { message, retryable: false } if message.contains("invalid api key"))
+            matches!(&events[0], StreamEvent::Error { message, retryable: false, error_class: Some(ModelErrorClass::Auth) } if message.contains("invalid api key"))
         );
         assert!(decoder.finish().is_empty());
     }
@@ -470,5 +502,21 @@ mod tests {
             endpoint_url("http://127.0.0.1:8080/v1/"),
             "http://127.0.0.1:8080/v1/chat/completions"
         );
+    }
+
+    #[test]
+    fn test_openai_decoder_parses_cached_tokens() {
+        let mut decoder = OpenAiDecoder::new();
+        let _ = feed(
+            &mut decoder,
+            r#"{"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":40}}}"#,
+        );
+        let events = feed(&mut decoder, "[DONE]");
+        assert!(events.contains(&StreamEvent::Usage {
+            input_tokens: 100,
+            output_tokens: 20,
+            cached_input_tokens: 40,
+            cache_creation_input_tokens: 0,
+        }));
     }
 }

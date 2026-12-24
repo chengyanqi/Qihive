@@ -101,6 +101,12 @@ pub enum AgentEvent {
     Usage {
         input_tokens: u64,
         output_tokens: u64,
+        /// 本轮命中缓存的输入 token（M2.0）
+        #[serde(default)]
+        cached_input_tokens: u64,
+        /// 本轮写入缓存的输入 token（M2.0）
+        #[serde(default)]
+        cache_creation_input_tokens: u64,
         total_input_tokens: u64,
         total_output_tokens: u64,
     },
@@ -130,6 +136,8 @@ pub fn usage_event(turn_usage: Usage, total_input: u64, total_output: u64) -> Ag
     AgentEvent::Usage {
         input_tokens: turn_usage.input_tokens,
         output_tokens: turn_usage.output_tokens,
+        cached_input_tokens: turn_usage.cached_input_tokens,
+        cache_creation_input_tokens: turn_usage.cache_creation_input_tokens,
         total_input_tokens: total_input,
         total_output_tokens: total_output,
     }

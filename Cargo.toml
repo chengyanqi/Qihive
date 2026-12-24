@@ -41,6 +41,10 @@ fs2 = "0.4"
 # 计算 diff 的 SHA-256 摘要（VerificationResult / SnapshotInfo）
 sha2 = "0.10"
 
+[target.'cfg(unix)'.dependencies]
+# 类 Unix 进程组信号终止（M2.0）
+libc = "0.2"
+
 [dev-dependencies]
 tempfile = "3"
 

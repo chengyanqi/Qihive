@@ -15,6 +15,8 @@ use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
 
 use super::{optional_u64, required_str, Tool, ToolContext, ToolError, ToolOutput};
+use crate::context::SpillWriter;
+use crate::sandbox::ProcessGuard;
 use crate::util::truncate_chars;
 
 /// 默认命令超时（秒）
@@ -64,11 +66,43 @@ Windows 使用 PowerShell（找不到时回退 cmd），类 Unix 使用 sh。\
     }
 
     async fn execute(&self, args: &Value, ctx: &ToolContext) -> ToolOutput {
-        match run_shell_impl(args, ctx).await {
+        let started = Instant::now();
+        let command = args
+            .get("command")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let result = run_shell_impl(args, ctx).await;
+        if let Some(audit) = &ctx.audit {
+            let (allowed, exit_code, reason) = match &result {
+                Ok(output) => (
+                    true,
+                    parse_shell_exit_code(&output.content),
+                    output.is_error.then(|| "命令执行失败".to_string()),
+                ),
+                Err(err) => (false, None, Some(err.to_string())),
+            };
+            let _ = audit.record_shell(
+                None,
+                None,
+                &command,
+                allowed,
+                reason.as_deref(),
+                exit_code,
+                Some(started.elapsed().as_millis() as u64),
+            );
+        }
+        match result {
             Ok(output) => output,
             Err(err) => err.into_output(),
         }
     }
+}
+
+fn parse_shell_exit_code(content: &str) -> Option<i32> {
+    let first_line = content.lines().next()?;
+    let value = first_line.strip_prefix("退出码:")?.trim();
+    value.parse::<i32>().ok()
 }
 
 #[derive(Debug, Default)]
@@ -100,6 +134,7 @@ async fn run_shell_impl(args: &Value, ctx: &ToolContext) -> Result<ToolOutput, T
     }
     let mut child = spawn_shell(&ctx.root, command_text)
         .map_err(|err| ToolError::Io(format!("启动 Shell 失败：{err}")))?;
+    let guard = ProcessGuard::attach(&child);
     let stdout_pipe = child
         .stdout
         .take()
@@ -108,8 +143,10 @@ async fn run_shell_impl(args: &Value, ctx: &ToolContext) -> Result<ToolOutput, T
         .stderr
         .take()
         .ok_or_else(|| ToolError::Io("无法捕获子进程 stderr".to_string()))?;
-    let stdout_task = tokio::spawn(read_limited(stdout_pipe, MAX_CAPTURE_BYTES));
-    let stderr_task = tokio::spawn(read_limited(stderr_pipe, MAX_CAPTURE_BYTES));
+    let stdout_spill = ctx.spill.as_ref().map(|store| store.start_writer("stdout"));
+    let stderr_spill = ctx.spill.as_ref().map(|store| store.start_writer("stderr"));
+    let stdout_task = tokio::spawn(read_limited(stdout_pipe, MAX_CAPTURE_BYTES, stdout_spill));
+    let stderr_task = tokio::spawn(read_limited(stderr_pipe, MAX_CAPTURE_BYTES, stderr_spill));
 
     let outcome = wait_with_limits(&mut child, timeout_secs, &ctx.cancel).await;
     match outcome {
@@ -122,11 +159,15 @@ async fn run_shell_impl(args: &Value, ctx: &ToolContext) -> Result<ToolOutput, T
             })
         }
         WaitOutcome::Exited(Err(err)) => {
-            let _ = child.kill().await;
+            guard
+                .terminate(&mut child, Duration::from_millis(500))
+                .await;
             Err(ToolError::Io(format!("等待 Shell 进程失败：{err}")))
         }
         WaitOutcome::TimedOut => {
-            terminate(&mut child).await;
+            guard
+                .terminate(&mut child, Duration::from_millis(2000))
+                .await;
             let stdout = collect_reader(stdout_task).await;
             let stderr = collect_reader(stderr_task).await;
             Ok(timeout_output(
@@ -136,7 +177,9 @@ async fn run_shell_impl(args: &Value, ctx: &ToolContext) -> Result<ToolOutput, T
             ))
         }
         WaitOutcome::Cancelled => {
-            terminate(&mut child).await;
+            guard
+                .terminate(&mut child, Duration::from_millis(2000))
+                .await;
             let stdout = collect_reader(stdout_task).await;
             let stderr = collect_reader(stderr_task).await;
             Ok(timeout_output("命令已取消，已终止进程", &stdout, &stderr))
@@ -158,13 +201,13 @@ async fn wait_with_limits(
     }
 }
 
-async fn terminate(child: &mut Child) {
-    let _ = child.kill().await;
-    let _ = child.wait().await;
-}
-
-/// 持续读取管道，只保留前 `limit` 字节，其余继续读走以避免子进程阻塞
-async fn read_limited<R: AsyncRead + Unpin>(mut reader: R, limit: usize) -> Captured {
+/// 持续读取管道，只保留前 `limit` 字节，其余继续读走以避免子进程阻塞；
+/// 若提供落盘写入器，则把完整输出流式写入落盘文件（M2.0 基础）。
+async fn read_limited<R: AsyncRead + Unpin>(
+    mut reader: R,
+    limit: usize,
+    mut spill: Option<SpillWriter>,
+) -> Captured {
     let mut buffer = [0u8; 4096];
     let mut kept: Vec<u8> = Vec::new();
     let mut truncated = false;
@@ -172,6 +215,9 @@ async fn read_limited<R: AsyncRead + Unpin>(mut reader: R, limit: usize) -> Capt
         match reader.read(&mut buffer).await {
             Ok(0) | Err(_) => break,
             Ok(count) => {
+                if let Some(writer) = &mut spill {
+                    let _ = writer.write(&buffer[..count]);
+                }
                 if kept.len() < limit {
                     let take = (limit - kept.len()).min(count);
                     kept.extend_from_slice(&buffer[..take]);
@@ -183,6 +229,9 @@ async fn read_limited<R: AsyncRead + Unpin>(mut reader: R, limit: usize) -> Capt
                 }
             }
         }
+    }
+    if let Some(writer) = spill {
+        let _ = writer.finish();
     }
     Captured {
         text: String::from_utf8_lossy(&kept).into_owned(),
@@ -276,6 +325,7 @@ fn spawn_shell(root: &Path, command_text: &str) -> std::io::Result<Child> {
     {
         let mut shell = Command::new("sh");
         shell.args(["-c", command_text]);
+        shell.process_group(0);
         configure_command(&mut shell, root);
         shell.spawn()
     }
@@ -315,6 +365,7 @@ pub async fn run_command_capture(
     }
     let mut child = spawn_shell(root, command_text)
         .map_err(|err| format!("启动 Shell 失败（{}）：{err}", root.display()))?;
+    let guard = ProcessGuard::attach(&child);
     let stdout_pipe = child
         .stdout
         .take()
@@ -323,8 +374,8 @@ pub async fn run_command_capture(
         .stderr
         .take()
         .ok_or_else(|| "无法捕获子进程 stderr".to_string())?;
-    let stdout_task = tokio::spawn(read_limited(stdout_pipe, MAX_CAPTURE_BYTES));
-    let stderr_task = tokio::spawn(read_limited(stderr_pipe, MAX_CAPTURE_BYTES));
+    let stdout_task = tokio::spawn(read_limited(stdout_pipe, MAX_CAPTURE_BYTES, None));
+    let stderr_task = tokio::spawn(read_limited(stderr_pipe, MAX_CAPTURE_BYTES, None));
 
     let outcome = wait_with_limits(&mut child, timeout_secs.max(1), cancel).await;
     match outcome {
@@ -343,11 +394,15 @@ pub async fn run_command_capture(
             })
         }
         WaitOutcome::Exited(Err(err)) => {
-            let _ = child.kill().await;
+            guard
+                .terminate(&mut child, Duration::from_millis(500))
+                .await;
             Err(format!("等待 Shell 进程失败：{err}"))
         }
         WaitOutcome::TimedOut => {
-            terminate(&mut child).await;
+            guard
+                .terminate(&mut child, Duration::from_millis(2000))
+                .await;
             let stdout = collect_reader(stdout_task).await;
             let stderr = collect_reader(stderr_task).await;
             Ok(ShellCommandResult {
@@ -362,7 +417,9 @@ pub async fn run_command_capture(
             })
         }
         WaitOutcome::Cancelled => {
-            terminate(&mut child).await;
+            guard
+                .terminate(&mut child, Duration::from_millis(2000))
+                .await;
             let stdout = collect_reader(stdout_task).await;
             let stderr = collect_reader(stderr_task).await;
             Ok(ShellCommandResult {

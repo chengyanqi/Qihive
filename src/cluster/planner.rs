@@ -2305,10 +2305,14 @@ async fn call_provider(
             StreamEvent::Usage {
                 input_tokens,
                 output_tokens,
+                cached_input_tokens,
+                cache_creation_input_tokens,
             } => {
                 reply.usage = Some(Usage {
                     input_tokens,
                     output_tokens,
+                    cached_input_tokens,
+                    cache_creation_input_tokens,
                 });
             }
             StreamEvent::Error { message, .. } => {

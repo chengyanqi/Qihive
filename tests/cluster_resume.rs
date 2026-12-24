@@ -73,6 +73,8 @@ fn usage(input: u64, output: u64) -> StreamEvent {
     StreamEvent::Usage {
         input_tokens: input,
         output_tokens: output,
+        cached_input_tokens: 0,
+        cache_creation_input_tokens: 0,
     }
 }
 
@@ -213,6 +215,10 @@ fn snapshot_from_info(
         last_verification: None,
         error: None,
         updated_at: format_utc(0),
+        context_checkpoints: Vec::new(),
+        output_count: 0,
+        model_fallbacks: Vec::new(),
+        scope_leases: Vec::new(),
     }
 }
 
@@ -323,6 +329,10 @@ async fn test_resume_completed_not_rerun_running_wips_and_budget_not_reset() {
         last_verification: None,
         error: None,
         updated_at: format_utc(0),
+        context_checkpoints: Vec::new(),
+        output_count: 0,
+        model_fallbacks: Vec::new(),
+        scope_leases: Vec::new(),
     };
 
     let (store, bus) = create_persisted_run(
@@ -666,6 +676,10 @@ fn create_budget_paused_run(
         last_verification: None,
         error: None,
         updated_at: format_utc(0),
+        context_checkpoints: Vec::new(),
+        output_count: 0,
+        model_fallbacks: Vec::new(),
+        scope_leases: Vec::new(),
     };
     let (store, bus) = create_persisted_run(
         home,

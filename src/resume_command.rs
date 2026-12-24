@@ -16,11 +16,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::cli::{AttachArgs, CleanArgs, Cli, ResumeArgs, RunsArgs};
 use crate::cluster::{
-    build_worker_shell_policy, build_worker_tool_registry, detect_verify_commands, runs_dir,
-    shared_bus, BudgetLedger, ClusterEvent, CompositeVerifier, DagScheduler, GitWorktreeManager,
-    LlmVerifier, MergeStrategy, ModelRoles, Plan, PlanInput, RunMeta, RunSnapshot, RunStatus,
-    RunStore, TaskId, Verifier, VerifyCommandPolicy, VerifyMode, VerifySettings, WorkerEngine,
-    WorktreeManager,
+    build_worker_shell_policy, build_worker_tool_registry, detect_verify_commands, run_dir,
+    runs_dir, shared_bus_with_audit, BudgetLedger, ClusterEvent, CompositeVerifier, DagScheduler,
+    GitWorktreeManager, LlmVerifier, MergeStrategy, ModelRoles, Plan, PlanInput, RunMeta,
+    RunSnapshot, RunStatus, RunStore, TaskId, Verifier, VerifyCommandPolicy, VerifyMode,
+    VerifySettings, WorkerEngine, WorktreeManager,
 };
 use crate::config::{
     config_file_path, load_file_config, process_env_map, resolve_config, AppConfig,
@@ -31,6 +31,7 @@ use crate::provider::ProviderKind;
 use crate::run_command::{
     build_role_providers, exit_code_for_summary, finalize_failed_run, print_run_output,
 };
+use crate::security::AuditLogger;
 use crate::util::{format_utc, now_unix};
 
 fn lock_store(store: &Arc<Mutex<RunStore>>) -> MutexGuard<'_, RunStore> {
@@ -138,8 +139,9 @@ pub async fn run_resume_command(args: &ResumeArgs, root: &Cli, home: &Path) -> A
         verifier,
         tools,
         elapsed_offset_secs,
+        audit,
     } = effective;
-    let bus = shared_bus(store.clone());
+    let bus = shared_bus_with_audit(store.clone(), audit.clone());
     let from_seq = {
         let guard = lock_store(&store);
         guard
@@ -169,7 +171,8 @@ pub async fn run_resume_command(args: &ResumeArgs, root: &Cli, home: &Path) -> A
         budget.max_tokens_per_task,
         config.max_output_tokens,
     )
-    .with_budget(ledger.clone());
+    .with_budget(ledger.clone())
+    .with_audit(audit.clone());
     let worktrees: Arc<dyn WorktreeManager> = Arc::new(GitWorktreeManager::new(home));
     let scheduler = DagScheduler::new(
         worker,
@@ -187,7 +190,9 @@ pub async fn run_resume_command(args: &ResumeArgs, root: &Cli, home: &Path) -> A
         worker: config.model.clone(),
         planner: config.planner_model.clone(),
         verifier: config.verifier_model.clone(),
-    });
+    })
+    .with_cancel_grace_ms(config.durability.cancel_grace_ms)
+    .with_heartbeat_interval_secs(config.durability.heartbeat_interval_secs);
 
     let use_tui = !args.print
         && !args.json
@@ -276,6 +281,7 @@ struct ResumeContext {
     verifier: Arc<dyn Verifier>,
     tools: Arc<crate::tools::ToolRegistry>,
     elapsed_offset_secs: u64,
+    audit: Arc<AuditLogger>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -362,7 +368,18 @@ fn build_resume_context(
         detected_commands: detected_commands.clone(),
     };
     let shell_policy = build_worker_shell_policy(plan, &plan_input, allow_shell, &verify_commands);
-    let bus = shared_bus(store.clone());
+    {
+        let mut guard = lock_store(store);
+        guard.set_events_fsync(config.durability.events_fsync);
+    }
+    let run_dir_path = run_dir(home, &args.run_id);
+    let audit = Arc::new(AuditLogger::new(
+        Some(&run_dir_path),
+        Some(home),
+        Some(args.run_id.clone()),
+        config.audit.clone(),
+    ));
+    let bus = shared_bus_with_audit(store.clone(), audit.clone());
     let tools = Arc::new(build_worker_tool_registry(shell_policy, Some(bus)));
     let verify_settings = VerifySettings {
         auto_detect: !no_auto_verify,
@@ -405,6 +422,7 @@ fn build_resume_context(
         verifier,
         tools,
         elapsed_offset_secs,
+        audit,
     })
 }
 
@@ -441,6 +459,14 @@ fn resolve_resume_config(
         .or_else(|| snapshot.verifier_model.clone());
     merged.base_url = args.base_url.clone().or_else(|| root.base_url.clone());
     merged.api_key = args.api_key.clone().or_else(|| root.api_key.clone());
+    merged.stream_idle_timeout_secs = args
+        .stream_idle_timeout_secs
+        .or(root.stream_idle_timeout_secs);
+    merged.events_fsync = args.events_fsync.or(root.events_fsync);
+    merged.cancel_grace_ms = args.cancel_grace_ms.or(root.cancel_grace_ms);
+    merged.heartbeat_interval_secs = args
+        .heartbeat_interval_secs
+        .or(root.heartbeat_interval_secs);
     merged.cwd = Some(repo_root.to_path_buf());
     merged.prompt.clear();
     merged.resume = None;

@@ -25,7 +25,7 @@ use super::model::{
     RunSnapshot, RunStatus, RunSummary, Task, TaskFailure, TaskId, TaskSnapshot, TaskStatus,
     Verdict, VerificationResult, WorkerRole, WorkerSpec,
 };
-use super::store::{RunStore, SharedRunStore};
+use super::store::{HeartbeatInfo, RunStore, SharedRunStore};
 use super::verifier::{
     CompositeVerifier, VerificationContext, Verifier, VerifyMode, VerifySettings,
 };
@@ -403,6 +403,10 @@ pub struct DagScheduler {
     integration_home: Option<PathBuf>,
     /// 各角色模型名（写入 summary 与报告）
     role_models: Option<ModelRoles>,
+    /// 心跳写入间隔（秒，0 关闭；M2.0）
+    heartbeat_interval_secs: u64,
+    /// 取消宽限（毫秒；M2.0）
+    cancel_grace_ms: u64,
 }
 
 impl DagScheduler {
@@ -429,7 +433,21 @@ impl DagScheduler {
             merge_strategy: MergeStrategy::None,
             integration_home: None,
             role_models: None,
+            heartbeat_interval_secs: 5,
+            cancel_grace_ms: 5_000,
         }
+    }
+
+    /// 设置心跳写入间隔（秒，0 关闭；M2.0）
+    pub fn with_heartbeat_interval_secs(mut self, secs: u64) -> Self {
+        self.heartbeat_interval_secs = secs;
+        self
+    }
+
+    /// 设置取消宽限（毫秒；M2.0）
+    pub fn with_cancel_grace_ms(mut self, ms: u64) -> Self {
+        self.cancel_grace_ms = ms;
+        self
     }
 
     /// 设置合并策略与 QIHIVE_HOME（仅 `integration` 策略会创建 `qihive/integration/<run-id>`）
@@ -522,6 +540,22 @@ impl DagScheduler {
     ) -> AppResult<RunSummary> {
         let run_cancel = CancellationToken::new();
         let wall_timed_out = Arc::new(AtomicBool::new(false));
+        let _ = write_heartbeat(&self.store, &run.run_id);
+        let heartbeat_task = if self.heartbeat_interval_secs > 0 {
+            let store = self.store.clone();
+            let run_id = run.run_id.clone();
+            let interval = Duration::from_secs(self.heartbeat_interval_secs);
+            Some(tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(interval);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    ticker.tick().await;
+                    let _ = write_heartbeat(&store, &run_id);
+                }
+            }))
+        } else {
+            None
+        };
         let user_watcher = spawn_user_cancel_watcher(&cancel, &run_cancel);
         let remaining_wall = self
             .ledger
@@ -542,7 +576,7 @@ impl DagScheduler {
         loop {
             self.refresh_stop_reason(&cancel, &run_cancel, &wall_timed_out, &mut state)?;
             if state.stop_reason.is_some() && cancel_grace.is_none() {
-                cancel_grace = Some(Instant::now() + Duration::from_secs(5));
+                cancel_grace = Some(Instant::now() + Duration::from_millis(self.cancel_grace_ms));
             }
             if state.stop_reason.is_none() {
                 self.dispatch_available(&run, &plan, &mut state, &mut join_set, &run_cancel)?;
@@ -586,6 +620,9 @@ impl DagScheduler {
 
         user_watcher.abort();
         wall_watcher.abort();
+        if let Some(task) = heartbeat_task {
+            task.abort();
+        }
         if !state.running.is_empty() {
             let remaining: Vec<TaskId> = state.running.keys().cloned().collect();
             for task_id in remaining {
@@ -636,6 +673,10 @@ impl DagScheduler {
                     last_verification: None,
                     error: None,
                     updated_at: now.clone(),
+                    context_checkpoints: Vec::new(),
+                    output_count: 0,
+                    model_fallbacks: Vec::new(),
+                    scope_leases: Vec::new(),
                 });
             snapshot.max_attempts = task.max_attempts.unwrap_or(run.max_attempts).clamp(1, 4);
             snapshots.insert(task.id.clone(), snapshot);
@@ -1021,6 +1062,10 @@ impl DagScheduler {
                 last_verification: None,
                 error: None,
                 updated_at: now_iso(),
+                context_checkpoints: Vec::new(),
+                output_count: 0,
+                model_fallbacks: Vec::new(),
+                scope_leases: Vec::new(),
             };
             self.save_task(&snapshot)?;
             snapshots.insert(task.id.clone(), snapshot);
@@ -2290,6 +2335,9 @@ impl DagScheduler {
             let previous = guard.load_run().ok();
             let mut meta = run.clone();
             meta.updated_at = now_iso();
+            let snapshot_defaults = previous
+                .clone()
+                .unwrap_or_else(|| RunSnapshot::new(meta.clone()));
             let run_snapshot = RunSnapshot {
                 meta,
                 status,
@@ -2343,6 +2391,7 @@ impl DagScheduler {
                 merge_strategy: self.merge_strategy,
                 planner_tokens: self.ledger.planner_used(),
                 verifier_tokens: self.ledger.verifier_used(),
+                ..snapshot_defaults
             };
             guard.save_run(&run_snapshot)?;
         }
@@ -2366,6 +2415,17 @@ impl DagScheduler {
         })?;
         Ok(())
     }
+}
+
+fn write_heartbeat(store: &SharedRunStore, run_id: &str) -> AppResult<()> {
+    let guard = lock_store(store);
+    guard.write_heartbeat(&HeartbeatInfo {
+        run_id: run_id.to_string(),
+        pid: std::process::id(),
+        updated_at: format_utc(now_unix()),
+        updated_at_unix: now_unix(),
+        active_tasks: 0,
+    })
 }
 
 fn spawn_user_cancel_watcher(

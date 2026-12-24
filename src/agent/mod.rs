@@ -17,6 +17,7 @@ use crate::event::{usage_event, AgentEvent, AgentOutcome, EventSink, FinishReaso
 use crate::provider::{
     ChatMessage, ChatRequest, Provider, ProviderStream, StreamEvent, ToolCall, Usage,
 };
+use crate::security::{AuditLogger, PermissionDecisionKind, PermissionTier};
 use crate::session::Session;
 use crate::tools::{ToolContext, ToolOutput, ToolRegistry};
 
@@ -131,6 +132,7 @@ pub struct SingleAgent {
     total_input_tokens: u64,
     total_output_tokens: u64,
     approval_counter: u64,
+    audit: Option<Arc<AuditLogger>>,
 }
 
 #[derive(Default)]
@@ -172,7 +174,14 @@ impl SingleAgent {
             total_input_tokens: 0,
             total_output_tokens: 0,
             approval_counter: 0,
+            audit: None,
         }
+    }
+
+    /// 注入审计日志写入器（M2.0）
+    pub fn with_audit(mut self, audit: Arc<AuditLogger>) -> Self {
+        self.audit = Some(audit);
+        self
     }
 
     /// 绑定会话并从会话中恢复历史、累计用量（用于新建空会话或 `--resume`）。
@@ -404,10 +413,24 @@ impl SingleAgent {
                 .check_permission(&call.id, &call.name, &summary, cancel, sink)
                 .await
             {
+                if let Some(audit) = &self.audit {
+                    let _ = audit.record_permission(
+                        None,
+                        &call.name,
+                        tier_for_tool(&call.name, read_only),
+                        &summary,
+                        PermissionDecisionKind::Deny,
+                        &message,
+                        "permission_mode",
+                    );
+                }
                 return ToolOutput::error("permission_denied", message);
             }
         }
-        let ctx = ToolContext::new(self.config.root.clone(), cancel.clone());
+        let mut ctx = ToolContext::new(self.config.root.clone(), cancel.clone());
+        if let Some(audit) = &self.audit {
+            ctx = ctx.with_audit(audit.clone());
+        }
         self.tools.execute(&call.name, &call.arguments, &ctx).await
     }
 
@@ -483,6 +506,29 @@ impl SingleAgent {
             allowed,
             remember,
         });
+        if let Some(audit) = &self.audit {
+            let decision = if allowed {
+                PermissionDecisionKind::Allow
+            } else {
+                PermissionDecisionKind::Deny
+            };
+            let reason = if allowed {
+                ""
+            } else if cancel.is_cancelled() {
+                "操作已取消"
+            } else {
+                "用户拒绝"
+            };
+            let _ = audit.record_permission(
+                None,
+                name,
+                tier_for_tool(name, false),
+                summary,
+                decision,
+                reason,
+                "interactive_approval",
+            );
+        }
         if allowed {
             return PermissionCheck::Allowed;
         }
@@ -565,6 +611,8 @@ impl Agent for SingleAgent {
         Usage {
             input_tokens: self.total_input_tokens,
             output_tokens: self.total_output_tokens,
+            cached_input_tokens: 0,
+            cache_creation_input_tokens: 0,
         }
     }
 
@@ -602,8 +650,18 @@ async fn consume_stream(
                     Some(StreamEvent::ToolCallComplete { id, name, arguments, .. }) => {
                         result.calls.push(ToolCall { id, name, arguments });
                     }
-                    Some(StreamEvent::Usage { input_tokens, output_tokens }) => {
-                        result.usage = Some(Usage { input_tokens, output_tokens });
+                    Some(StreamEvent::Usage {
+                        input_tokens,
+                        output_tokens,
+                        cached_input_tokens,
+                        cache_creation_input_tokens,
+                    }) => {
+                        result.usage = Some(Usage {
+                            input_tokens,
+                            output_tokens,
+                            cached_input_tokens,
+                            cache_creation_input_tokens,
+                        });
                     }
                     Some(StreamEvent::Done { .. }) => break,
                     Some(StreamEvent::Error { message, .. }) => {
@@ -616,6 +674,16 @@ async fn consume_stream(
         }
     }
     result
+}
+
+fn tier_for_tool(name: &str, read_only: bool) -> PermissionTier {
+    if read_only {
+        PermissionTier::ReadOnly
+    } else if name == "run_shell" {
+        PermissionTier::ProcessExec
+    } else {
+        PermissionTier::WorkspaceWrite
+    }
 }
 
 fn parse_args_object(arguments: &str) -> Option<serde_json::Value> {

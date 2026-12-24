@@ -15,21 +15,23 @@ use tokio_util::sync::CancellationToken;
 use crate::cli::{Cli, RunArgs};
 use crate::cluster::{
     build_run_summary, build_worker_shell_policy, build_worker_tool_registry, collect_plan_input,
-    ensure_no_persist_error, load_and_validate_plan_file, render_report_markdown, shared_bus,
-    validate_command_safety, BudgetLedger, BusPlannerObserver, ClusterEvent, ClusterEventBus,
-    CompositeVerifier, DagScheduler, GitWorktreeManager, LlmPlanner, LlmVerifier, MergeStrategy,
-    ModelRoles, Plan, PlanInput, PlanInputOptions, PlanMetadata, PlanValidationOptions, Planner,
-    PlannerOptions, RunBudget, RunMeta, RunSnapshot, RunStatus, RunStore, RunSummary,
-    SharedRunStore, Verifier, VerifyCommandPolicy, VerifyMode, VerifySettings, WorkerEngine,
-    WorktreeManager, DEFAULT_MAX_AGENTS, DEFAULT_MAX_ATTEMPTS, DEFAULT_MAX_TASK_SECS,
-    DEFAULT_MAX_TOKENS_PER_TASK, DEFAULT_MAX_TOTAL_TOKENS, DEFAULT_MAX_WALL_SECS, MAX_TASKS_LIMIT,
+    ensure_no_persist_error, load_and_validate_plan_file, render_report_markdown, run_dir,
+    shared_bus_with_audit, validate_command_safety, BudgetLedger, BusPlannerObserver, ClusterEvent,
+    ClusterEventBus, CompositeVerifier, DagScheduler, GitWorktreeManager, LlmPlanner, LlmVerifier,
+    MergeStrategy, ModelRoles, Plan, PlanInput, PlanInputOptions, PlanMetadata,
+    PlanValidationOptions, Planner, PlannerOptions, RunBudget, RunMeta, RunSnapshot, RunStatus,
+    RunStore, RunSummary, SharedRunStore, Verifier, VerifyCommandPolicy, VerifyMode,
+    VerifySettings, WorkerEngine, WorktreeManager, DEFAULT_MAX_AGENTS, DEFAULT_MAX_ATTEMPTS,
+    DEFAULT_MAX_TASK_SECS, DEFAULT_MAX_TOKENS_PER_TASK, DEFAULT_MAX_TOTAL_TOKENS,
+    DEFAULT_MAX_WALL_SECS, MAX_TASKS_LIMIT,
 };
 use crate::config::{
     config_file_path, load_file_config, missing_api_key_message, process_env_map, resolve_config,
     AppConfig,
 };
 use crate::error::{AppError, AppResult};
-use crate::provider::{build_http_client, create_provider};
+use crate::provider::{build_http_client, create_provider_with_options};
+use crate::security::AuditLogger;
 use crate::tools::ToolRegistry;
 use crate::util::{format_utc, make_run_id, now_unix};
 
@@ -78,7 +80,18 @@ pub async fn run_run_command(args: &RunArgs, root: &Cli, home: &Path) -> AppResu
     initial_snapshot.verifier_model = Some(config.verifier_model.clone());
     initial_snapshot.merge_strategy = merge_strategy;
     let store = Arc::new(Mutex::new(RunStore::create(home, &initial_snapshot)?));
-    let bus = shared_bus(store.clone());
+    {
+        let mut guard = lock_store(&store);
+        guard.set_events_fsync(config.durability.events_fsync);
+    }
+    let run_dir_path = run_dir(home, &run_meta.run_id);
+    let audit = Arc::new(AuditLogger::new(
+        Some(&run_dir_path),
+        Some(home),
+        Some(run_meta.run_id.clone()),
+        config.audit.clone(),
+    ));
+    let bus = shared_bus_with_audit(store.clone(), audit.clone());
     emit_run_started(&bus, &run_meta, budget.max_total_tokens)?;
 
     let plan = match acquire_plan(
@@ -158,6 +171,7 @@ pub async fn run_run_command(args: &RunArgs, root: &Cli, home: &Path) -> AppResu
         bus,
         budget,
         ledger,
+        audit,
         started_at,
     )
     .await
@@ -191,13 +205,15 @@ pub(crate) fn build_role_providers(config: &AppConfig) -> AppResult<RoleProvider
         .filter(|key| !key.trim().is_empty())
         .ok_or_else(|| AppError::msg(missing_api_key_message(config.provider)))?;
     let client = build_http_client().map_err(AppError::msg)?;
+    let runtime_options = config.provider_runtime_options();
     let make = |model: &str| {
-        create_provider(
+        create_provider_with_options(
             client.clone(),
             config.provider,
             &config.base_url,
             &api_key,
             model,
+            runtime_options,
         )
     };
     Ok(RoleProviders {
@@ -337,6 +353,7 @@ async fn execute_run_and_finalize(
     bus: Arc<ClusterEventBus>,
     budget: RunBudget,
     ledger: Arc<BudgetLedger>,
+    audit: Arc<AuditLogger>,
     started_at: Instant,
 ) -> AppResult<i32> {
     let worker = WorkerEngine::new(
@@ -350,7 +367,8 @@ async fn execute_run_and_finalize(
         budget.max_tokens_per_task,
         config.max_output_tokens,
     )
-    .with_budget(ledger.clone());
+    .with_budget(ledger.clone())
+    .with_audit(audit.clone());
     let worktrees: Arc<dyn WorktreeManager> = Arc::new(GitWorktreeManager::new(home));
     let use_tui = !args.print
         && !args.json
@@ -379,7 +397,9 @@ async fn execute_run_and_finalize(
         worker: config.model.clone(),
         planner: config.planner_model.clone(),
         verifier: config.verifier_model.clone(),
-    });
+    })
+    .with_cancel_grace_ms(config.durability.cancel_grace_ms)
+    .with_heartbeat_interval_secs(config.durability.heartbeat_interval_secs);
     if let Some(registry) = &task_cancels {
         scheduler = scheduler.with_task_cancel_registry(registry.clone());
     }
@@ -524,6 +544,14 @@ fn merge_run_cli(root: &Cli, args: &RunArgs) -> Cli {
     merged.cwd = args.cwd.clone().or_else(|| root.cwd.clone());
     merged.max_turns = args.max_turns.or(root.max_turns);
     merged.max_output_tokens = args.max_output_tokens.or(root.max_output_tokens);
+    merged.stream_idle_timeout_secs = args
+        .stream_idle_timeout_secs
+        .or(root.stream_idle_timeout_secs);
+    merged.events_fsync = args.events_fsync.or(root.events_fsync);
+    merged.cancel_grace_ms = args.cancel_grace_ms.or(root.cancel_grace_ms);
+    merged.heartbeat_interval_secs = args
+        .heartbeat_interval_secs
+        .or(root.heartbeat_interval_secs);
     merged.prompt = args.prompt.clone();
     merged.resume = None;
     merged.print = false;
@@ -700,6 +728,9 @@ pub(crate) fn finalize_failed_run(
         let previous = guard.load_run().ok();
         let mut meta = run.clone();
         meta.updated_at = format_utc(now_unix());
+        let snapshot_defaults = previous
+            .clone()
+            .unwrap_or_else(|| RunSnapshot::new(meta.clone()));
         let run_snapshot = RunSnapshot {
             meta,
             status,
@@ -755,6 +786,7 @@ pub(crate) fn finalize_failed_run(
                 .as_ref()
                 .map(|item| item.verifier_tokens)
                 .unwrap_or(0),
+            ..snapshot_defaults
         };
         guard.save_run(&run_snapshot)?;
     }

@@ -16,6 +16,7 @@ use crate::agent::{Agent, AgentConfig, PermissionMode, SingleAgent};
 use crate::error::{AppError, AppResult};
 use crate::event::AgentOutcome;
 use crate::provider::Provider;
+use crate::security::AuditLogger;
 use crate::session::Session;
 use crate::tools::ToolRegistry;
 
@@ -32,6 +33,7 @@ pub struct WorkerEngine {
     max_token_budget: u64,
     max_output_tokens: u32,
     budget: Option<Arc<BudgetLedger>>,
+    audit: Option<Arc<AuditLogger>>,
 }
 
 impl WorkerEngine {
@@ -59,7 +61,14 @@ impl WorkerEngine {
             max_token_budget,
             max_output_tokens,
             budget: None,
+            audit: None,
         }
+    }
+
+    /// 注入审计日志写入器（M2.0）
+    pub fn with_audit(mut self, audit: Arc<AuditLogger>) -> Self {
+        self.audit = Some(audit);
+        self
     }
 
     /// 绑定共享预算账本；Worker 的每次模型用量将实时计入账本并触发阈值/取消
@@ -116,13 +125,18 @@ impl WorkerEngine {
             provider_label: self.provider_label.clone(),
             model: self.model.clone(),
         };
-        let mut agent = SingleAgent::new(
+        let agent = SingleAgent::new(
             self.provider.clone(),
             self.tools.clone(),
             config,
             PermissionMode::Auto,
         )
         .with_session(session);
+        let mut agent = if let Some(audit) = &self.audit {
+            agent.with_audit(audit.clone())
+        } else {
+            agent
+        };
         let mut sink = WorkerEventSink::new(
             bus.clone(),
             spec.task_id.clone(),

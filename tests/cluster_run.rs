@@ -74,6 +74,8 @@ fn usage(input: u64, output: u64) -> StreamEvent {
     StreamEvent::Usage {
         input_tokens: input,
         output_tokens: output,
+        cached_input_tokens: 0,
+        cache_creation_input_tokens: 0,
     }
 }
 
@@ -96,6 +98,7 @@ fn error_event(message: &str) -> StreamEvent {
     StreamEvent::Error {
         message: message.to_string(),
         retryable: false,
+        error_class: None,
     }
 }
 
@@ -2387,4 +2390,50 @@ async fn test_scheduler_verifier_usage_exhausts_task_budget_without_rework() {
         .path()
         .join("worktrees/run-verify-budget-1/t1")
         .exists());
+}
+
+#[tokio::test]
+async fn test_scheduler_writes_heartbeat_and_records_format_version() {
+    let (repo_dir, head) = setup_repo();
+    let repo = repo_dir.path();
+    let home = tempfile::tempdir().unwrap();
+    let plan = plan_with(vec![task("t1", "写心跳", &[])]);
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![
+            tool_call(
+                0,
+                "call_1",
+                "write_file",
+                json!({"path": "hb.txt", "content": "ok"}),
+            ),
+            usage(5, 2),
+            done("tool_calls"),
+        ],
+        vec![text("完成"), usage(5, 2), done("stop")],
+    ]));
+    let mut harness = build_harness(repo, home.path(), &head, "run-hb-1", &plan, provider, false);
+    harness.scheduler = harness
+        .scheduler
+        .with_heartbeat_interval_secs(1)
+        .with_cancel_grace_ms(100);
+    let summary = harness
+        .scheduler
+        .run(harness.run.clone(), plan, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(summary.status, RunStatus::Completed);
+    let heartbeat_path = home
+        .path()
+        .join("runs")
+        .join("run-hb-1")
+        .join("heartbeat.json");
+    let text = std::fs::read_to_string(&heartbeat_path).expect("应写入 heartbeat.json");
+    let heartbeat: qihive::cluster::HeartbeatInfo = serde_json::from_str(&text).unwrap();
+    assert_eq!(heartbeat.run_id, "run-hb-1");
+    assert!(heartbeat.pid > 0);
+    let snapshot = lock_store(&harness.store).load_run().unwrap();
+    assert_eq!(
+        snapshot.format_version,
+        Some(qihive::cluster::RUN_FORMAT_VERSION)
+    );
 }

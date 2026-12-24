@@ -17,7 +17,7 @@ use crate::config::{
     AppConfig,
 };
 use crate::error::{AppError, AppResult};
-use crate::provider::{build_http_client, create_provider};
+use crate::provider::{build_http_client, create_provider_with_options};
 
 /// 执行 `qihive plan`，返回进程退出码（0 成功、1 由上层处理、4 计划校验失败）。
 pub async fn run_plan_command(args: &PlanArgs, root: &Cli, home: &Path) -> AppResult<i32> {
@@ -124,12 +124,13 @@ async fn generate_plan(
         .filter(|key| !key.trim().is_empty())
         .ok_or_else(|| AppError::msg(missing_api_key_message(config.provider)))?;
     let client = build_http_client().map_err(AppError::msg)?;
-    let provider = create_provider(
+    let provider = create_provider_with_options(
         client,
         config.provider,
         &config.base_url,
         &api_key,
         &config.planner_model,
+        config.provider_runtime_options(),
     );
     let input_options = PlanInputOptions {
         agents: args.agents,

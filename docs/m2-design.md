@@ -1158,7 +1158,9 @@ allow_tier_override_explicit = false
 # worker = ["gpt-4.1-mini", "gpt-4.1-nano"]
 # planner = ["claude-sonnet-4-5"]
 
-[provider]
+[provider_runtime]
+# 说明：顶层 provider 已是协议字符串，TOML 中无法同时声明 [provider] 表，
+# 因此 M2.0 将运行配置段命名为 provider_runtime（设计勘误）
 # 全局并发上限与排队超时
 max_concurrency = 8
 queue_timeout_secs = 300
@@ -1338,7 +1340,7 @@ pub struct RateLimitGuard {
 - 收到 429 时：若响应带 `Retry-After`，更新对应模型的“暂停直到”时间戳，后续请求在该时间前排队等待或直接触发重试退避；同时可降低该模型并发（`AIMD` 可选，M2 先做固定冷却）。
 - 队列等待超时返回 `ModelErrorClass::Timeout`（`queue_timeout`），计入重试/降级逻辑。
 - 事件/指标记录 `queue_ms`；TUI 显示排队数（可选）。
-- 配置优先级：`[models.<id>] max_concurrency/rpm/tpm` > `[provider]` 默认值 > 不限制；`--provider-max-concurrency` 覆盖全局并发。
+- 配置优先级：`[models.<id>] max_concurrency/rpm/tpm` > `[provider_runtime]` 默认值 > 不限制；`--provider-max-concurrency` 覆盖全局并发。
 
 ### 6.6 成本估算与预算联动
 
@@ -2388,7 +2390,7 @@ circuit_breaker_threshold = 5
 circuit_breaker_cooldown_secs = 60
 fallback_models = []
 
-[provider]
+[provider_runtime]
 max_concurrency = 8
 queue_timeout_secs = 300
 stream_idle_timeout_secs = 90

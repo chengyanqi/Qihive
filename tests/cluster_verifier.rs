@@ -68,6 +68,8 @@ fn usage(input: u64, output: u64) -> StreamEvent {
     StreamEvent::Usage {
         input_tokens: input,
         output_tokens: output,
+        cached_input_tokens: 0,
+        cache_creation_input_tokens: 0,
     }
 }
 
@@ -575,10 +577,12 @@ async fn test_llm_verifier_parse_retry_text_json_and_failures() {
         vec![StreamEvent::Error {
             message: "模拟网络错误".into(),
             retryable: false,
+            error_class: None,
         }],
         vec![StreamEvent::Error {
             message: "模拟网络错误".into(),
             retryable: false,
+            error_class: None,
         }],
     ]));
     let llm = LlmVerifier::new(

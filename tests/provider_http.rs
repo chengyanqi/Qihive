@@ -196,6 +196,8 @@ async fn test_openai_provider_streams_sse_with_tool_call_and_auth() {
     assert!(events.contains(&StreamEvent::Usage {
         input_tokens: 11,
         output_tokens: 7,
+        cached_input_tokens: 0,
+        cache_creation_input_tokens: 0,
     }));
     assert!(matches!(
         events.last(),
@@ -277,6 +279,8 @@ async fn test_anthropic_provider_streams_sse_tool_use_and_headers() {
     assert!(events.contains(&StreamEvent::Usage {
         input_tokens: 30,
         output_tokens: 19,
+        cached_input_tokens: 0,
+        cache_creation_input_tokens: 0,
     }));
     assert!(matches!(
         events.last(),
@@ -360,7 +364,9 @@ async fn test_provider_retries_once_then_reports_chinese_http_error() {
     let error = events
         .iter()
         .find_map(|event| match event {
-            StreamEvent::Error { message, retryable } => Some((message.clone(), *retryable)),
+            StreamEvent::Error {
+                message, retryable, ..
+            } => Some((message.clone(), *retryable)),
             _ => None,
         })
         .expect("应产生 Error 事件");
@@ -400,7 +406,9 @@ async fn test_provider_auth_error_is_chinese_and_not_retried() {
     let error = events
         .iter()
         .find_map(|event| match event {
-            StreamEvent::Error { message, retryable } => Some((message.clone(), *retryable)),
+            StreamEvent::Error {
+                message, retryable, ..
+            } => Some((message.clone(), *retryable)),
             _ => None,
         })
         .expect("应产生 Error 事件");
@@ -485,4 +493,53 @@ async fn test_openai_provider_with_planner_sends_forced_tool_choice() {
     assert!(system_prompt.contains("submit_plan"));
     let user_prompt = body["messages"][1]["content"].as_str().unwrap();
     assert!(user_prompt.contains("实现登录"));
+}
+
+#[tokio::test]
+async fn test_provider_stream_idle_timeout_reports_error_class() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let attempts = Arc::new(Mutex::new(0usize));
+    let attempts_server = attempts.clone();
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _request = read_request(&mut stream).await.unwrap();
+            *attempts_server.lock().unwrap() += 1;
+            tokio::spawn(async move {
+                let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n\r\n";
+                let _ = stream.write_all(header.as_bytes()).await;
+                let _ = stream.flush().await;
+                // 保持连接但不发送任何数据，触发流式空闲超时
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            });
+        }
+    });
+    let provider = OpenAiProvider::new(
+        build_http_client().unwrap(),
+        base_url,
+        "test-key",
+        "test-model",
+    )
+    .with_stream_idle_timeout(Some(Duration::from_millis(120)));
+    let events = collect_stream(provider.stream_chat(sample_request())).await;
+    server.await.unwrap();
+    assert_eq!(*attempts.lock().unwrap(), 2, "未输出内容前应自动重试一次");
+    let error = events
+        .iter()
+        .find_map(|event| match event {
+            StreamEvent::Error {
+                message,
+                retryable,
+                error_class,
+            } => Some((message.clone(), *retryable, *error_class)),
+            _ => None,
+        })
+        .expect("应产生 Error 事件");
+    assert!(error.0.contains("空闲超时"), "错误信息：{}", error.0);
+    assert!(error.1);
+    assert_eq!(
+        error.2,
+        Some(qihive::provider::ModelErrorClass::StreamIdleTimeout)
+    );
 }

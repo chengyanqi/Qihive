@@ -16,8 +16,9 @@ use reqwest::{Client, StatusCode};
 use serde_json::Value;
 use tokio::time::sleep;
 
+use super::routing::DEFAULT_STREAM_IDLE_TIMEOUT_SECS;
 use super::sse::{SseFrame, SseParser};
-use super::types::StreamEvent;
+use super::types::{ModelErrorClass, StreamEvent};
 use super::ProviderStream;
 use crate::util::single_line_preview;
 
@@ -45,6 +46,8 @@ pub struct TransportConfig {
     pub max_attempts: usize,
     /// 重试前等待时间
     pub retry_delay: Duration,
+    /// 流式读取空闲超时（M2.0；None 表示关闭）
+    pub stream_idle_timeout: Option<Duration>,
 }
 
 impl TransportConfig {
@@ -62,6 +65,7 @@ impl TransportConfig {
             body,
             max_attempts: 2,
             retry_delay: Duration::from_millis(250),
+            stream_idle_timeout: Some(Duration::from_secs(DEFAULT_STREAM_IDLE_TIMEOUT_SECS)),
         }
     }
 }
@@ -88,6 +92,7 @@ where
                     yield StreamEvent::Error {
                         message: append_retry_note(failure.message, attempt),
                         retryable: failure.retryable,
+                        error_class: Some(failure.error_class),
                     };
                     return;
                 }
@@ -97,8 +102,22 @@ where
             let mut body = response.bytes_stream();
             let mut emitted_content = false;
             let mut interrupted: Option<String> = None;
+            let mut idle_timed_out = false;
 
-            while let Some(chunk) = body.next().await {
+            loop {
+                let next = match cfg.stream_idle_timeout {
+                    Some(limit) => match tokio::time::timeout(limit, body.next()).await {
+                        Ok(item) => item,
+                        Err(_) => {
+                            idle_timed_out = true;
+                            break;
+                        }
+                    },
+                    None => body.next().await,
+                };
+                let Some(chunk) = next else {
+                    break;
+                };
                 match chunk {
                     Ok(bytes) => {
                         for frame in parser.push(&bytes) {
@@ -117,12 +136,35 @@ where
                 }
             }
 
+            if idle_timed_out {
+                if !emitted_content && attempt < max_attempts {
+                    attempt += 1;
+                    sleep(cfg.retry_delay).await;
+                    continue;
+                }
+                yield StreamEvent::Error {
+                    message: build_stream_idle_timeout_message(
+                        cfg.label,
+                        cfg.stream_idle_timeout.unwrap_or_default(),
+                        emitted_content,
+                    ),
+                    retryable: true,
+                    error_class: Some(ModelErrorClass::StreamIdleTimeout),
+                };
+                return;
+            }
+
             if let Some(error_text) = interrupted {
                 if !emitted_content && attempt < max_attempts {
                     attempt += 1;
                     sleep(cfg.retry_delay).await;
                     continue;
                 }
+                let error_class = if error_text.to_ascii_lowercase().contains("timed out") {
+                    ModelErrorClass::Timeout
+                } else {
+                    ModelErrorClass::Network
+                };
                 yield StreamEvent::Error {
                     message: build_stream_interrupt_message(
                         cfg.label,
@@ -131,6 +173,7 @@ where
                         attempt,
                     ),
                     retryable: true,
+                    error_class: Some(error_class),
                 };
                 return;
             }
@@ -152,6 +195,7 @@ where
 struct SendFailure {
     message: String,
     retryable: bool,
+    error_class: ModelErrorClass,
 }
 
 /// 发送单次请求；非 2xx 状态和网络错误都转换成中文错误。
@@ -171,20 +215,30 @@ async fn send_once(
         Ok(response) => {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
+            let error_class = ModelErrorClass::classify_status(status.as_u16(), &body);
             Err(SendFailure {
                 message: build_http_error(cfg.label, &cfg.url, status, &body),
                 retryable: is_retryable_status(status),
+                error_class,
             })
         }
-        Err(err) => Err(SendFailure {
-            message: format!(
-                "无法连接{}（{url}）：{detail}。可能原因：网络不通、代理配置异常或 --base-url 不正确。",
-                cfg.label,
-                url = cfg.url,
-                detail = err
-            ),
-            retryable: true,
-        }),
+        Err(err) => {
+            let error_class = if err.is_timeout() {
+                ModelErrorClass::Timeout
+            } else {
+                ModelErrorClass::Network
+            };
+            Err(SendFailure {
+                message: format!(
+                    "无法连接{}（{url}）：{detail}。可能原因：网络不通、代理配置异常或 --base-url 不正确。",
+                    cfg.label,
+                    url = cfg.url,
+                    detail = err
+                ),
+                retryable: true,
+                error_class,
+            })
+        }
     }
 }
 
@@ -224,6 +278,22 @@ pub fn build_http_error(label: &str, url: &str, status: StatusCode, body: &str) 
         _ => "接口返回了异常状态码。",
     };
     format!("{label}返回 HTTP {code}：{hint} 请求地址：{url}。服务端返回：{detail}")
+}
+
+/// 构造流式空闲超时提示
+fn build_stream_idle_timeout_message(
+    label: &str,
+    timeout: Duration,
+    emitted_content: bool,
+) -> String {
+    let secs = timeout.as_secs();
+    if emitted_content {
+        format!(
+            "{label}响应流空闲超时（{secs} 秒未收到新数据）：已显示收到的部分内容，为避免重复未自动重试。"
+        )
+    } else {
+        format!("{label}响应流空闲超时（{secs} 秒未收到新数据），请检查网络或服务端状态。")
+    }
 }
 
 /// 构造流中断提示

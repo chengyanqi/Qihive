@@ -154,6 +154,10 @@ fn prepare_verifying_run() -> PreparedRun {
         last_verification: None,
         error: None,
         updated_at: format_utc(0),
+        context_checkpoints: Vec::new(),
+        output_count: 0,
+        model_fallbacks: Vec::new(),
+        scope_leases: Vec::new(),
     };
     store.save_task(&snapshot).unwrap();
     let mut store = store;

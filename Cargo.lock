@@ -972,6 +972,7 @@ dependencies = [
  "crossterm",
  "fs2",
  "futures-util",
+ "libc",
  "ratatui",
  "regex",
  "reqwest",

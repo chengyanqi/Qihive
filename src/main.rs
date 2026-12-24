@@ -15,11 +15,12 @@ use qihive::diff_command::run_diff_command;
 use qihive::error::{AppError, AppResult};
 use qihive::plan_command::run_plan_command;
 use qihive::print::run_print;
-use qihive::provider::{build_http_client, create_provider};
+use qihive::provider::{build_http_client, create_provider_with_options};
 use qihive::resume_command::{
     run_attach_command, run_clean_command, run_resume_command, run_runs_command,
 };
 use qihive::run_command::run_run_command;
+use qihive::security::AuditLogger;
 use qihive::session::{format_session_list, list_sessions, Session};
 use qihive::tools::ToolRegistry;
 use qihive::tui::run_tui;
@@ -93,13 +94,20 @@ async fn launch(config: AppConfig) -> AppResult<i32> {
         .filter(|key| !key.trim().is_empty())
         .ok_or_else(|| AppError::msg(missing_api_key_message(config.provider)))?;
     let client = build_http_client().map_err(AppError::msg)?;
-    let provider = create_provider(
+    let provider = create_provider_with_options(
         client,
         config.provider,
         &config.base_url,
         &api_key,
         &config.model,
+        config.provider_runtime_options(),
     );
+    let audit = Arc::new(AuditLogger::new(
+        None,
+        Some(&config.home_dir),
+        None,
+        config.audit.clone(),
+    ));
     let tools = Arc::new(ToolRegistry::coding_default());
     let agent_config = AgentConfig {
         system_prompt: config.system_prompt.clone(),
@@ -129,8 +137,9 @@ async fn launch(config: AppConfig) -> AppResult<i32> {
         } else {
             PermissionMode::Deny
         };
-        let mut agent =
-            SingleAgent::new(provider, tools, agent_config, permission).with_session(session);
+        let mut agent = SingleAgent::new(provider, tools, agent_config, permission)
+            .with_session(session)
+            .with_audit(audit.clone());
         return run_print(&mut agent, prompt).await;
     }
 
@@ -140,7 +149,9 @@ async fn launch(config: AppConfig) -> AppResult<i32> {
     } else {
         PermissionMode::Ask(approvals.clone())
     };
-    let agent = SingleAgent::new(provider, tools, agent_config, permission).with_session(session);
+    let agent = SingleAgent::new(provider, tools, agent_config, permission)
+        .with_session(session)
+        .with_audit(audit);
     let status = StatusInfo {
         provider: config.provider.label().to_string(),
         model: config.model.clone(),

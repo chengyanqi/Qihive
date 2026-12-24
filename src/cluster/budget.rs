@@ -55,6 +55,12 @@ pub struct RunBudget {
     pub planner_output_tokens: u32,
     /// Verifier 单次最大 token 预算（M1.3 使用）
     pub verifier_max_tokens: u64,
+    /// Run 费用上限（微美元；M2.0 占位，M2.3 启用；None 表示不限制）
+    #[serde(default)]
+    pub max_cost_micros: Option<u64>,
+    /// 单任务费用上限（微美元；M2.0 占位，M2.3 启用；None 表示不单独限制）
+    #[serde(default)]
+    pub max_cost_per_task_micros: Option<u64>,
 }
 
 impl Default for RunBudget {
@@ -68,6 +74,8 @@ impl Default for RunBudget {
             max_attempts: DEFAULT_MAX_ATTEMPTS,
             planner_output_tokens: DEFAULT_PLANNER_OUTPUT_TOKENS,
             verifier_max_tokens: DEFAULT_VERIFIER_MAX_TOKENS,
+            max_cost_micros: None,
+            max_cost_per_task_micros: None,
         }
     }
 }
@@ -101,6 +109,12 @@ impl RunBudget {
         }
         if self.planner_output_tokens == 0 {
             return Err("planner_output_tokens 必须大于 0".to_string());
+        }
+        if self.max_cost_micros == Some(0) {
+            return Err("max_cost_micros 必须大于 0（或省略表示不限制）".to_string());
+        }
+        if self.max_cost_per_task_micros == Some(0) {
+            return Err("max_cost_per_task_micros 必须大于 0（或省略表示不限制）".to_string());
         }
         Ok(())
     }

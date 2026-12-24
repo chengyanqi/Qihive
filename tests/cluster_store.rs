@@ -58,6 +58,10 @@ fn sample_task_snapshot(status: TaskStatus) -> TaskSnapshot {
         last_verification: None,
         error: None,
         updated_at: "2026-12-21T00:00:01Z".into(),
+        context_checkpoints: Vec::new(),
+        output_count: 0,
+        model_fallbacks: Vec::new(),
+        scope_leases: Vec::new(),
     }
 }
 

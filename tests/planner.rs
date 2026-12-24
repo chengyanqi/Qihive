@@ -77,6 +77,7 @@ fn error_event(message: &str) -> StreamEvent {
     StreamEvent::Error {
         message: message.to_string(),
         retryable: false,
+        error_class: None,
     }
 }
 

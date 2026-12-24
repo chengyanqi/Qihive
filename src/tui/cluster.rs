@@ -2163,6 +2163,9 @@ mod tests {
             integration_branch: None,
             report_path: Some("/tmp/report.md".into()),
             patches_dir: Some("/tmp/patches".into()),
+            cost_micros: None,
+            metrics_path: None,
+            sandbox_backend: None,
         };
         finished.apply_event(&ClusterEvent::RunFinished { summary });
         assert!(finished.finished);
@@ -2297,6 +2300,16 @@ mod tests {
             merge_strategy: crate::cluster::MergeStrategy::None,
             planner_tokens: 0,
             verifier_tokens: 0,
+            format_version: Some(crate::cluster::RUN_FORMAT_VERSION),
+            router_mode: Default::default(),
+            summarizer_model: None,
+            fallback_models: Vec::new(),
+            max_model_retries: None,
+            provider_max_concurrency: None,
+            max_cost_micros: None,
+            cost_micros: None,
+            sandbox_backend: None,
+            last_event_seq: None,
         };
         let task = TaskSnapshot {
             task_id: "t1".into(),
@@ -2316,6 +2329,10 @@ mod tests {
             last_verification: Some(sample_verification(true)),
             error: None,
             updated_at: "t1".into(),
+            context_checkpoints: Vec::new(),
+            output_count: 0,
+            model_fallbacks: Vec::new(),
+            scope_leases: Vec::new(),
         };
         let events = vec![SequencedClusterEvent {
             seq: 1,
@@ -2335,6 +2352,9 @@ mod tests {
                     integration_branch: None,
                     report_path: None,
                     patches_dir: None,
+                    cost_micros: None,
+                    metrics_path: None,
+                    sandbox_backend: None,
                 },
             },
         }];

@@ -11,9 +11,58 @@ use serde::{Deserialize, Serialize};
 use super::budget::RunBudget;
 use super::verifier::VerifyMode;
 use crate::event::{AgentEvent, AgentOutcome};
+use crate::provider::RouterMode;
 
 /// 运行唯一标识，例如 `run-20261221-120000-a1b2`
 pub type RunId = String;
+/// 新 Run 写入的 run.json 格式版本（M2.0）
+pub const RUN_FORMAT_VERSION: u32 = 2;
+
+/// `events.jsonl` 持久化强度策略（M2.0）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FsyncPolicy {
+    /// 每条事件写入后 fsync
+    #[value(name = "always")]
+    Always,
+    /// 仅关键事件（终态、校验、结束、审计、致命错误等）fsync（默认）
+    #[default]
+    #[value(name = "critical")]
+    Critical,
+    /// 仅 flush，不 fsync
+    #[value(name = "never")]
+    Never,
+}
+
+impl FsyncPolicy {
+    /// 配置/CLI 名称
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Always => "always",
+            Self::Critical => "critical",
+            Self::Never => "never",
+        }
+    }
+
+    /// 从字符串解析（不区分大小写）
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "always" => Some(Self::Always),
+            "critical" => Some(Self::Critical),
+            "never" => Some(Self::Never),
+            _ => None,
+        }
+    }
+
+    /// 指定事件是否需要 fsync
+    pub fn should_sync(self, event: &ClusterEvent) -> bool {
+        match self {
+            Self::Always => true,
+            Self::Never => false,
+            Self::Critical => event.is_critical_for_fsync(),
+        }
+    }
+}
 /// 任务唯一标识（在单个 Plan 内唯一）
 pub type TaskId = String;
 
@@ -622,6 +671,36 @@ pub struct RunSnapshot {
     pub planner_tokens: u64,
     #[serde(default)]
     pub verifier_tokens: u64,
+    /// run.json 格式版本（M2.0；旧文件缺省视为 1）
+    #[serde(default)]
+    pub format_version: Option<u32>,
+    /// 路由模式占位（M2.3 启用）
+    #[serde(default)]
+    pub router_mode: RouterMode,
+    /// 摘要模型占位（M2.1/M2.3）
+    #[serde(default)]
+    pub summarizer_model: Option<String>,
+    /// 模型降级链占位（M2.3）
+    #[serde(default)]
+    pub fallback_models: Vec<String>,
+    /// 单次模型调用最大重试次数占位（M2.3）
+    #[serde(default)]
+    pub max_model_retries: Option<u32>,
+    /// Provider 并发上限占位（M2.3）
+    #[serde(default)]
+    pub provider_max_concurrency: Option<u32>,
+    /// Run 费用上限占位（M2.3，微美元）
+    #[serde(default)]
+    pub max_cost_micros: Option<u64>,
+    /// 已消耗费用占位（M2.3，微美元）
+    #[serde(default)]
+    pub cost_micros: Option<u64>,
+    /// 实际使用的沙箱后端占位（M2.4）
+    #[serde(default)]
+    pub sandbox_backend: Option<String>,
+    /// 最近持久化事件序号占位（M2.0 心跳/恢复一致性）
+    #[serde(default)]
+    pub last_event_seq: Option<u64>,
 }
 
 impl RunSnapshot {
@@ -645,6 +724,16 @@ impl RunSnapshot {
             merge_strategy: MergeStrategy::None,
             planner_tokens: 0,
             verifier_tokens: 0,
+            format_version: Some(RUN_FORMAT_VERSION),
+            router_mode: RouterMode::Fixed,
+            summarizer_model: None,
+            fallback_models: Vec::new(),
+            max_model_retries: None,
+            provider_max_concurrency: None,
+            max_cost_micros: None,
+            cost_micros: None,
+            sandbox_backend: None,
+            last_event_seq: None,
         }
     }
 }
@@ -683,6 +772,18 @@ pub struct TaskSnapshot {
     pub last_verification: Option<VerificationResult>,
     pub error: Option<TaskFailure>,
     pub updated_at: String,
+    /// 上下文压缩检查点 ID 列表占位（M2.1）
+    #[serde(default)]
+    pub context_checkpoints: Vec<String>,
+    /// 落盘输出数量占位（M2.1）
+    #[serde(default)]
+    pub output_count: u32,
+    /// 模型降级记录占位（M2.3）
+    #[serde(default)]
+    pub model_fallbacks: Vec<String>,
+    /// 写范围租约占位（M2.0 并发冲突增强）
+    #[serde(default)]
+    pub scope_leases: Vec<String>,
 }
 
 /// 任务失败信息
@@ -733,11 +834,21 @@ pub struct RunSummary {
     pub integration_branch: Option<String>,
     pub report_path: Option<String>,
     pub patches_dir: Option<String>,
+    /// 费用占位（M2.3，微美元）
+    #[serde(default)]
+    pub cost_micros: Option<u64>,
+    /// 指标文件路径占位（M2.5）
+    #[serde(default)]
+    pub metrics_path: Option<String>,
+    /// 实际使用的沙箱后端占位（M2.4）
+    #[serde(default)]
+    pub sandbox_backend: Option<String>,
 }
 
 /// 集群运行期间产生的统一事件（M1.1 起写入 events.jsonl 并广播给 TUI）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum ClusterEvent {
     RunStarted {
         run_id: RunId,
@@ -858,6 +969,24 @@ pub enum ClusterEvent {
         message: String,
         fatal: bool,
     },
+}
+
+impl ClusterEvent {
+    /// 是否为需要 fsync 的关键事件（`durability.events_fsync = "critical"` 时使用）
+    pub fn is_critical_for_fsync(&self) -> bool {
+        match self {
+            Self::RunFinished { .. }
+            | Self::VerificationFinished { .. }
+            | Self::BudgetExhausted { .. }
+            | Self::ShellAudit { .. }
+            | Self::RunCancelling { .. }
+            | Self::PlanCreated { .. }
+            | Self::PlanFallback { .. } => true,
+            Self::TaskStatusChanged { to, .. } => to.is_terminal(),
+            Self::Error { fatal, .. } => *fatal,
+            _ => false,
+        }
+    }
 }
 
 /// 带单调序号与时间戳的事件包装（用于 `events.jsonl`）

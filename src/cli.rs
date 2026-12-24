@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 
-use crate::cluster::{MergeStrategy, PlannerFallback, VerifyMode};
+use crate::cluster::{FsyncPolicy, MergeStrategy, PlannerFallback, VerifyMode};
 use crate::provider::ProviderKind;
 
 /// Qihive：低开销、高性能的编码 Agent 集群工具（M0 单 Agent 内核）
@@ -70,6 +70,22 @@ pub struct Cli {
     /// 单次模型回复最大输出 token（Anthropic 必填，OpenAI 兼容接口不下发）
     #[arg(long, value_name = "TOKENS")]
     pub max_output_tokens: Option<u32>,
+
+    /// 流式读取空闲超时（秒，0 关闭；默认 90）
+    #[arg(long, value_name = "SECS")]
+    pub stream_idle_timeout_secs: Option<u64>,
+
+    /// events.jsonl 持久化强度：always / critical / never（默认 critical）
+    #[arg(long, value_enum, value_name = "POLICY")]
+    pub events_fsync: Option<FsyncPolicy>,
+
+    /// 取消宽限时间（毫秒，默认 5000）
+    #[arg(long, value_name = "MS")]
+    pub cancel_grace_ms: Option<u64>,
+
+    /// 心跳写入间隔（秒，0 关闭；默认 5）
+    #[arg(long, value_name = "SECS")]
+    pub heartbeat_interval_secs: Option<u64>,
 
     /// 列出已保存的会话后退出
     #[arg(long)]
@@ -206,6 +222,22 @@ pub struct RunArgs {
     #[arg(long, value_name = "TOKENS")]
     pub max_output_tokens: Option<u32>,
 
+    /// 流式读取空闲超时（秒，0 关闭；默认沿用配置或 90）
+    #[arg(long, value_name = "SECS")]
+    pub stream_idle_timeout_secs: Option<u64>,
+
+    /// events.jsonl 持久化强度：always / critical / never
+    #[arg(long, value_enum, value_name = "POLICY")]
+    pub events_fsync: Option<FsyncPolicy>,
+
+    /// 取消宽限时间（毫秒）
+    #[arg(long, value_name = "MS")]
+    pub cancel_grace_ms: Option<u64>,
+
+    /// 心跳写入间隔（秒，0 关闭）
+    #[arg(long, value_name = "SECS")]
+    pub heartbeat_interval_secs: Option<u64>,
+
     /// 保留全部任务 worktree（默认成功后清理，失败/取消任务保留）
     #[arg(long)]
     pub keep_worktrees: bool,
@@ -302,6 +334,22 @@ pub struct ResumeArgs {
     #[arg(long, value_name = "TOKENS")]
     pub extend_budget: Option<u64>,
 
+    /// 流式读取空闲超时（秒，0 关闭；默认沿用配置或 90）
+    #[arg(long, value_name = "SECS")]
+    pub stream_idle_timeout_secs: Option<u64>,
+
+    /// events.jsonl 持久化强度：always / critical / never
+    #[arg(long, value_enum, value_name = "POLICY")]
+    pub events_fsync: Option<FsyncPolicy>,
+
+    /// 取消宽限时间（毫秒）
+    #[arg(long, value_name = "MS")]
+    pub cancel_grace_ms: Option<u64>,
+
+    /// 心跳写入间隔（秒，0 关闭）
+    #[arg(long, value_name = "SECS")]
+    pub heartbeat_interval_secs: Option<u64>,
+
     /// 成功后也保留全部 worktree
     #[arg(long)]
     pub keep_worktrees: bool,
@@ -338,6 +386,10 @@ impl ResumeArgs {
             allow_shell: args.allow_shell,
             allow_planner_commands: args.allow_planner_commands,
             extend_budget: args.extend_budget,
+            stream_idle_timeout_secs: args.stream_idle_timeout_secs,
+            events_fsync: args.events_fsync,
+            cancel_grace_ms: args.cancel_grace_ms,
+            heartbeat_interval_secs: args.heartbeat_interval_secs,
             keep_worktrees: args.keep_worktrees,
             merge_strategy: args.merge_strategy,
             print: args.print,

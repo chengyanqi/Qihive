@@ -108,6 +108,8 @@ fn usage(input: u64, output: u64) -> StreamEvent {
     StreamEvent::Usage {
         input_tokens: input,
         output_tokens: output,
+        cached_input_tokens: 0,
+        cache_creation_input_tokens: 0,
     }
 }
 
@@ -532,6 +534,7 @@ async fn test_agent_stream_error_does_not_poison_history() {
         StreamEvent::Error {
             message: "模拟网络中断".to_string(),
             retryable: true,
+            error_class: Some(qihive::provider::ModelErrorClass::Network),
         },
     ]]));
     let mut agent = make_agent(provider, &root, PermissionMode::Auto, 8, 100_000);
