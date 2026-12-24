@@ -45,6 +45,8 @@ pub(crate) struct RoleProviders {
     pub planner: Arc<dyn crate::provider::Provider>,
     pub worker: Arc<dyn crate::provider::Provider>,
     pub verifier: Arc<dyn crate::provider::Provider>,
+    pub summarizer: Arc<dyn crate::provider::Provider>,
+    pub summarizer_model: String,
 }
 
 /// 执行 `qihive run`，返回进程退出码（0 全成功、1 失败、2 部分成功、3 取消/预算耗尽、
@@ -156,12 +158,21 @@ pub async fn run_run_command(args: &RunArgs, root: &Cli, home: &Path) -> AppResu
         },
         verifier_max_tokens: budget.verifier_max_tokens,
     };
-    let verifier = build_run_verifier(args, &config, home, providers.verifier.clone());
+    let verifier = build_run_verifier(
+        args,
+        &config,
+        home,
+        &run_dir_path,
+        providers.verifier.clone(),
+        providers.summarizer.clone(),
+    );
     execute_run_and_finalize(
         args,
         home,
         &config,
         providers.worker,
+        providers.summarizer,
+        providers.summarizer_model,
         tools,
         verifier,
         verify_settings,
@@ -181,7 +192,9 @@ fn build_run_verifier(
     args: &RunArgs,
     config: &AppConfig,
     home: &Path,
+    run_dir: &Path,
     provider: Arc<dyn crate::provider::Provider>,
+    summarizer: Arc<dyn crate::provider::Provider>,
 ) -> Arc<dyn Verifier> {
     let verify_mode = effective_verify(args);
     let mut composite = CompositeVerifier::new(verify_mode);
@@ -191,7 +204,12 @@ fn build_run_verifier(
             config.provider.label(),
             config.verifier_model.clone(),
             home.to_path_buf(),
-        );
+        )
+        .with_context(crate::cluster::verifier::verifier_context_options(
+            config,
+            summarizer,
+            run_dir.to_path_buf(),
+        ));
         composite = composite.with_llm(Arc::new(llm));
     }
     Arc::new(composite)
@@ -213,13 +231,20 @@ pub(crate) fn build_role_providers(config: &AppConfig) -> AppResult<RoleProvider
             &config.base_url,
             &api_key,
             model,
-            runtime_options,
+            runtime_options.with_prompt_cache(config.model_profile(model).supports_prompt_cache),
         )
+    };
+    let summarizer_model = if config.context.summarizer_model.trim().is_empty() {
+        config.model.clone()
+    } else {
+        config.context.summarizer_model.trim().to_string()
     };
     Ok(RoleProviders {
         planner: make(&config.planner_model),
         worker: make(&config.model),
         verifier: make(&config.verifier_model),
+        summarizer: make(&summarizer_model),
+        summarizer_model,
     })
 }
 
@@ -344,6 +369,8 @@ async fn execute_run_and_finalize(
     home: &Path,
     config: &AppConfig,
     provider: Arc<dyn crate::provider::Provider>,
+    summarizer_provider: Arc<dyn crate::provider::Provider>,
+    summarizer_model: String,
     tools: Arc<ToolRegistry>,
     verifier: Arc<dyn Verifier>,
     verify_settings: VerifySettings,
@@ -356,6 +383,10 @@ async fn execute_run_and_finalize(
     audit: Arc<AuditLogger>,
     started_at: Instant,
 ) -> AppResult<i32> {
+    let run_dir_path = {
+        let guard = lock_store(&store);
+        guard.run_dir().to_path_buf()
+    };
     let worker = WorkerEngine::new(
         provider,
         tools,
@@ -368,7 +399,14 @@ async fn execute_run_and_finalize(
         config.max_output_tokens,
     )
     .with_budget(ledger.clone())
-    .with_audit(audit.clone());
+    .with_audit(audit.clone())
+    .with_context(crate::cluster::worker::WorkerContextOptions {
+        config: config.context.clone(),
+        profile: config.model_profile(&config.model),
+        summarizer_provider,
+        summarizer_model,
+        run_dir: run_dir_path,
+    });
     let worktrees: Arc<dyn WorktreeManager> = Arc::new(GitWorktreeManager::new(home));
     let use_tui = !args.print
         && !args.json
@@ -552,6 +590,18 @@ fn merge_run_cli(root: &Cli, args: &RunArgs) -> Cli {
     merged.heartbeat_interval_secs = args
         .heartbeat_interval_secs
         .or(root.heartbeat_interval_secs);
+    merged.context_mode = args.context_mode.or(root.context_mode);
+    merged.context_window = args.context_window.or(root.context_window);
+    merged.compact_trigger_ratio = args.compact_trigger_ratio.or(root.compact_trigger_ratio);
+    merged.keep_recent_turns = args.keep_recent_turns.or(root.keep_recent_turns);
+    merged.tool_output_spill_bytes = args
+        .tool_output_spill_bytes
+        .or(root.tool_output_spill_bytes);
+    merged.summarizer_model = args
+        .summarizer_model
+        .clone()
+        .or_else(|| root.summarizer_model.clone());
+    merged.no_context_compaction = args.no_context_compaction || root.no_context_compaction;
     merged.prompt = args.prompt.clone();
     merged.resume = None;
     merged.print = false;
@@ -786,6 +836,7 @@ pub(crate) fn finalize_failed_run(
                 .as_ref()
                 .map(|item| item.verifier_tokens)
                 .unwrap_or(0),
+            compaction_tokens: summary.role_usage.compaction_tokens,
             ..snapshot_defaults
         };
         guard.save_run(&run_snapshot)?;
@@ -819,14 +870,15 @@ pub(crate) fn format_run_output(summary: &RunSummary) -> String {
         summary.models.planner, summary.models.worker, summary.models.verifier
     ));
     output.push_str(&format!(
-        "任务数量：{}，耗时：{} ms，模型调用：{} 轮，用量：{} tokens（Planner {} / Worker {} / Verifier {}）\n",
+        "任务数量：{}，耗时：{} ms，模型调用：{} 轮，用量：{} tokens（Planner {} / Worker {} / Verifier {} / Compaction {}）\n",
         summary.tasks.len(),
         summary.duration_ms,
         summary.total_turns,
         summary.total_tokens,
         summary.role_usage.planner_tokens,
         summary.role_usage.worker_tokens,
-        summary.role_usage.verifier_tokens
+        summary.role_usage.verifier_tokens,
+        summary.role_usage.compaction_tokens
     ));
     output.push_str("\n任务结果：\n");
     for task in &summary.tasks {

@@ -480,14 +480,18 @@ pub struct RoleUsage {
     pub worker_tokens: u64,
     #[serde(default)]
     pub verifier_tokens: u64,
+    /// 上下文摘要压缩用量（M2.1）
+    #[serde(default)]
+    pub compaction_tokens: u64,
 }
 
 impl RoleUsage {
-    /// 三角色合计
+    /// 全部角色与上下文压缩合计
     pub fn total(&self) -> u64 {
         self.planner_tokens
             .saturating_add(self.worker_tokens)
             .saturating_add(self.verifier_tokens)
+            .saturating_add(self.compaction_tokens)
     }
 }
 
@@ -671,6 +675,9 @@ pub struct RunSnapshot {
     pub planner_tokens: u64,
     #[serde(default)]
     pub verifier_tokens: u64,
+    /// 上下文压缩摘要消耗的 token（M2.1；旧文件缺省为 0）
+    #[serde(default)]
+    pub compaction_tokens: u64,
     /// run.json 格式版本（M2.0；旧文件缺省视为 1）
     #[serde(default)]
     pub format_version: Option<u32>,
@@ -724,6 +731,7 @@ impl RunSnapshot {
             merge_strategy: MergeStrategy::None,
             planner_tokens: 0,
             verifier_tokens: 0,
+            compaction_tokens: 0,
             format_version: Some(RUN_FORMAT_VERSION),
             router_mode: RouterMode::Fixed,
             summarizer_model: None,
@@ -962,6 +970,34 @@ pub enum ClusterEvent {
         command: String,
         allowed: bool,
         reason: Option<String>,
+    },
+    /// 上下文压缩开始（M2.1）
+    ContextCompactionStarted {
+        task_id: TaskId,
+        trigger_ratio: f32,
+        before_tokens: u64,
+        available_window: u64,
+    },
+    /// 上下文压缩完成（M2.1）
+    ContextCompactionFinished {
+        task_id: TaskId,
+        checkpoint_id: String,
+        strategy: crate::context::CompactionStrategy,
+        before_tokens: u64,
+        after_tokens: u64,
+        summarized_messages: usize,
+        degraded: bool,
+        reason: Option<String>,
+        tokens_used: u64,
+        duration_ms: u64,
+    },
+    /// 工具大输出已落盘（M2.1）
+    ToolOutputSpilled {
+        task_id: TaskId,
+        output_id: String,
+        tool: String,
+        bytes: u64,
+        preview_chars: usize,
     },
     Error {
         scope: String,

@@ -1,6 +1,7 @@
 //! 内置工具系统：Tool trait、注册表、结构化输出与错误定义。
 
 pub mod fs;
+pub mod output;
 pub mod path;
 pub mod shell;
 
@@ -190,6 +191,9 @@ impl ToolRegistry {
         registry.register(Arc::new(fs::ListDirTool));
         registry.register(Arc::new(fs::GrepTool));
         registry.register(Arc::new(shell::RunShellTool));
+        registry.register(Arc::new(output::SearchOutputTool));
+        registry.register(Arc::new(output::ReadOutputTool));
+        registry.register(Arc::new(output::ListOutputsTool));
         registry
     }
 

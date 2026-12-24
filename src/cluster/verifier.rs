@@ -29,11 +29,17 @@ use super::model::{
 };
 use super::planner::{extract_json_from_text, validate_command_safety};
 use crate::agent::{Agent, AgentConfig, PermissionMode, SingleAgent};
+use crate::cluster::worker::sanitize_path_component;
+use crate::context::{
+    CheckpointStore, ContextConfig, ContextEngine, ContextMode, ModelProfile, OutputSpillStore,
+    TokenEstimator,
+};
 use crate::error::AppResult;
 use crate::event::{AgentEvent, AgentOutcome, EventSink, FinishReason};
 use crate::provider::Provider;
 use crate::session::Session;
 use crate::tools::fs::{GrepTool, ListDirTool, ReadFileTool};
+use crate::tools::output::{ListOutputsTool, ReadOutputTool, SearchOutputTool};
 use crate::tools::shell::run_command_capture;
 use crate::tools::{Tool, ToolContext, ToolOutput, ToolRegistry};
 use crate::util::truncate_chars;
@@ -865,6 +871,36 @@ pub fn submit_verification_schema() -> Value {
     })
 }
 
+/// Verifier 上下文引擎配置（M2.1）
+#[derive(Clone)]
+pub struct VerifierContextOptions {
+    pub config: ContextConfig,
+    pub profile: ModelProfile,
+    pub summarizer_provider: Arc<dyn Provider>,
+    pub summarizer_model: String,
+    pub run_dir: PathBuf,
+}
+
+/// 根据应用配置构造 Verifier 上下文引擎选项
+pub fn verifier_context_options(
+    config: &crate::config::AppConfig,
+    summarizer_provider: Arc<dyn Provider>,
+    run_dir: PathBuf,
+) -> VerifierContextOptions {
+    let summarizer_model = if config.context.summarizer_model.trim().is_empty() {
+        config.model.clone()
+    } else {
+        config.context.summarizer_model.trim().to_string()
+    };
+    VerifierContextOptions {
+        config: config.context.clone(),
+        profile: config.model_profile(&config.verifier_model),
+        summarizer_provider,
+        summarizer_model,
+        run_dir,
+    }
+}
+
 /// 独立 LLM Verifier：仅只读工具 + 强制 `submit_verification` 结论
 pub struct LlmVerifier {
     provider: Arc<dyn Provider>,
@@ -875,6 +911,7 @@ pub struct LlmVerifier {
     max_output_tokens: u32,
     max_diff_chars: usize,
     max_output_chars: usize,
+    context: Option<VerifierContextOptions>,
 }
 
 impl LlmVerifier {
@@ -894,7 +931,14 @@ impl LlmVerifier {
             max_output_tokens: 4096,
             max_diff_chars: DEFAULT_VERIFY_DIFF_CHARS,
             max_output_chars: DEFAULT_VERIFY_OUTPUT_CHARS,
+            context: None,
         }
+    }
+
+    /// 注入上下文引擎配置（M2.1）
+    pub fn with_context(mut self, options: VerifierContextOptions) -> Self {
+        self.context = Some(options);
+        self
     }
 
     /// 设置最大模型调用轮数
@@ -920,6 +964,15 @@ impl LlmVerifier {
         registry.register(Arc::new(ReadFileTool));
         registry.register(Arc::new(ListDirTool));
         registry.register(Arc::new(GrepTool));
+        if self
+            .context
+            .as_ref()
+            .is_some_and(|options| options.config.mode == ContextMode::Managed)
+        {
+            registry.register(Arc::new(SearchOutputTool));
+            registry.register(Arc::new(ReadOutputTool));
+            registry.register(Arc::new(ListOutputsTool));
+        }
         registry.register(Arc::new(SubmitVerificationTool::new(slot)));
         registry
     }
@@ -972,6 +1025,42 @@ impl Verifier for LlmVerifier {
         let mut agent =
             SingleAgent::new(self.provider.clone(), tools, config, PermissionMode::Auto)
                 .with_session(session);
+        if let Some(options) = &self.context {
+            if options.config.mode == ContextMode::Managed {
+                let dir_name = format!(
+                    "verifier-{}-{}",
+                    sanitize_path_component(&ctx.task.id),
+                    ctx.attempt
+                );
+                let spill = Arc::new(
+                    OutputSpillStore::new(
+                        options.run_dir.join("outputs").join(&dir_name),
+                        options.config.spill_config(),
+                    )
+                    .with_max_files(options.config.max_spill_files_per_task),
+                );
+                let checkpoints_dir = options.run_dir.join("context").join(&dir_name);
+                let estimator = Arc::new(TokenEstimator::new(options.config.estimate_safety_ratio));
+                let mut engine = ContextEngine::new(
+                    options.config.clone(),
+                    options.profile.clone(),
+                    self.model.clone(),
+                    estimator,
+                    Some(dir_name),
+                )
+                .with_spill(spill)
+                .with_checkpoint_store(CheckpointStore::new(checkpoints_dir))
+                .with_summarizer(
+                    options.summarizer_provider.clone(),
+                    options.summarizer_model.clone(),
+                );
+                if options.config.max_compactions_per_request == 0 {
+                    engine = engine.without_compaction();
+                }
+                engine.set_attempt(ctx.attempt);
+                agent = agent.with_context_engine(Arc::new(engine));
+            }
+        }
 
         let base_prompt =
             build_llm_verifier_prompt(ctx, self.max_diff_chars, self.max_output_chars);
@@ -1065,32 +1154,109 @@ struct VerifierUsageSink {
 
 impl EventSink for VerifierUsageSink {
     fn emit(&self, event: AgentEvent) {
-        let AgentEvent::Usage {
-            input_tokens,
-            output_tokens,
-            ..
-        } = &event
-        else {
-            return;
+        let accounting = match &event {
+            AgentEvent::Usage {
+                input_tokens,
+                output_tokens,
+                ..
+            } => Some(self.ledger.record_usage(
+                &BudgetScope::Verifier {
+                    task_id: self.task_id.clone(),
+                    attempt: self.attempt,
+                },
+                *input_tokens,
+                *output_tokens,
+            )),
+            AgentEvent::ContextCompactionFinished {
+                input_tokens,
+                output_tokens,
+                tokens_used,
+                ..
+            } => {
+                let (input, output) = if *input_tokens == 0 && *output_tokens == 0 {
+                    (*tokens_used, 0)
+                } else {
+                    (*input_tokens, *output_tokens)
+                };
+                Some(self.ledger.record_usage(
+                    &BudgetScope::Compaction {
+                        task_id: Some(self.task_id.clone()),
+                    },
+                    input,
+                    output,
+                ))
+            }
+            _ => None,
         };
-        let accounting = self.ledger.record_usage(
-            &BudgetScope::Verifier {
-                task_id: self.task_id.clone(),
-                attempt: self.attempt,
-            },
-            *input_tokens,
-            *output_tokens,
-        );
-        if let Some(bus) = &self.bus {
-            for budget_event in accounting_events(&accounting) {
-                let _ = bus.emit_best_effort(budget_event);
+        if let Some(accounting) = accounting {
+            if let Some(bus) = &self.bus {
+                for budget_event in accounting_events(&accounting) {
+                    let _ = bus.emit_best_effort(budget_event);
+                }
+            }
+            if accounting.run_exhausted {
+                self.run_cancel.cancel();
+                self.turn_cancel.cancel();
+            } else if accounting.task_exhausted {
+                self.turn_cancel.cancel();
             }
         }
-        if accounting.run_exhausted {
-            self.run_cancel.cancel();
-            self.turn_cancel.cancel();
-        } else if accounting.task_exhausted {
-            self.turn_cancel.cancel();
+        let Some(bus) = &self.bus else { return };
+        match event {
+            AgentEvent::ContextCompactionStarted {
+                trigger_ratio,
+                before_tokens,
+                available_window,
+                ..
+            } => {
+                let _ = bus.emit_best_effort(ClusterEvent::ContextCompactionStarted {
+                    task_id: self.task_id.clone(),
+                    trigger_ratio,
+                    before_tokens,
+                    available_window,
+                });
+            }
+            AgentEvent::ContextCompactionFinished {
+                checkpoint_id,
+                strategy,
+                before_tokens,
+                after_tokens,
+                summarized_messages,
+                degraded,
+                reason,
+                tokens_used,
+                duration_ms,
+                ..
+            } => {
+                let _ = bus.emit_best_effort(ClusterEvent::ContextCompactionFinished {
+                    task_id: self.task_id.clone(),
+                    checkpoint_id,
+                    strategy,
+                    before_tokens,
+                    after_tokens,
+                    summarized_messages,
+                    degraded,
+                    reason,
+                    tokens_used,
+                    duration_ms,
+                });
+            }
+            AgentEvent::ToolOutputSpilled {
+                output_id,
+                tool,
+                bytes,
+                preview_chars,
+                ..
+            } => {
+                let _ = bus.emit_best_effort(ClusterEvent::ToolOutputSpilled {
+                    task_id: self.task_id.clone(),
+                    output_id,
+                    tool,
+                    bytes,
+                    preview_chars,
+                });
+            }
+            _ => {}
         }
     }
 }

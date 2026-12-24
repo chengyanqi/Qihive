@@ -13,12 +13,26 @@ use super::budget::BudgetLedger;
 use super::event::{ClusterEventBus, WorkerEventSink};
 use super::model::{ClusterEvent, Task, WorkerSpec};
 use crate::agent::{Agent, AgentConfig, PermissionMode, SingleAgent};
+use crate::context::{
+    CheckpointStore, ContextConfig, ContextEngine, ContextMode, ModelProfile, OutputSpillStore,
+    TokenEstimator,
+};
 use crate::error::{AppError, AppResult};
 use crate::event::AgentOutcome;
 use crate::provider::Provider;
 use crate::security::AuditLogger;
 use crate::session::Session;
 use crate::tools::ToolRegistry;
+
+/// Worker 上下文引擎配置（M2.1）
+#[derive(Clone)]
+pub struct WorkerContextOptions {
+    pub config: ContextConfig,
+    pub profile: ModelProfile,
+    pub summarizer_provider: Arc<dyn Provider>,
+    pub summarizer_model: String,
+    pub run_dir: PathBuf,
+}
 
 /// Worker 运行引擎配置
 #[derive(Clone)]
@@ -34,6 +48,7 @@ pub struct WorkerEngine {
     max_output_tokens: u32,
     budget: Option<Arc<BudgetLedger>>,
     audit: Option<Arc<AuditLogger>>,
+    context: Option<Arc<WorkerContextOptions>>,
 }
 
 impl WorkerEngine {
@@ -62,6 +77,7 @@ impl WorkerEngine {
             max_output_tokens,
             budget: None,
             audit: None,
+            context: None,
         }
     }
 
@@ -74,6 +90,12 @@ impl WorkerEngine {
     /// 绑定共享预算账本；Worker 的每次模型用量将实时计入账本并触发阈值/取消
     pub fn with_budget(mut self, budget: Arc<BudgetLedger>) -> Self {
         self.budget = Some(budget);
+        self
+    }
+
+    /// 注入上下文引擎配置（M2.1）
+    pub fn with_context(mut self, options: WorkerContextOptions) -> Self {
+        self.context = Some(Arc::new(options));
         self
     }
 
@@ -137,6 +159,36 @@ impl WorkerEngine {
         } else {
             agent
         };
+        if let Some(options) = &self.context {
+            if options.config.mode == ContextMode::Managed {
+                let dir_name = sanitize_path_component(&spec.task_id);
+                let outputs_dir = options.run_dir.join("outputs").join(&dir_name);
+                let spill = Arc::new(
+                    OutputSpillStore::new(outputs_dir, options.config.spill_config())
+                        .with_max_files(options.config.max_spill_files_per_task),
+                );
+                let checkpoints_dir = options.run_dir.join("context").join(&dir_name);
+                let estimator = Arc::new(TokenEstimator::new(options.config.estimate_safety_ratio));
+                let mut engine = ContextEngine::new(
+                    options.config.clone(),
+                    options.profile.clone(),
+                    self.model.clone(),
+                    estimator,
+                    Some(spec.task_id.clone()),
+                )
+                .with_spill(spill)
+                .with_checkpoint_store(CheckpointStore::new(checkpoints_dir))
+                .with_summarizer(
+                    options.summarizer_provider.clone(),
+                    options.summarizer_model.clone(),
+                );
+                if options.config.max_compactions_per_request == 0 {
+                    engine = engine.without_compaction();
+                }
+                engine.set_attempt(spec.attempt);
+                agent = agent.with_context_engine(Arc::new(engine));
+            }
+        }
         let mut sink = WorkerEventSink::new(
             bus.clone(),
             spec.task_id.clone(),
@@ -157,6 +209,45 @@ impl WorkerEngine {
             session_id,
             outcome,
         })
+    }
+}
+
+/// 根据应用配置构造 Worker 上下文引擎选项（摘要模型缺省复用 Worker 模型）
+pub fn worker_context_options(
+    config: &crate::config::AppConfig,
+    summarizer_provider: Arc<dyn Provider>,
+    run_dir: PathBuf,
+) -> WorkerContextOptions {
+    let summarizer_model = if config.context.summarizer_model.trim().is_empty() {
+        config.model.clone()
+    } else {
+        config.context.summarizer_model.trim().to_string()
+    };
+    WorkerContextOptions {
+        config: config.context.clone(),
+        profile: config.model_profile(&config.model),
+        summarizer_provider,
+        summarizer_model,
+        run_dir,
+    }
+}
+
+/// 将任务 ID 等标识转为安全的路径组件
+pub fn sanitize_path_component(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        "task".to_string()
+    } else {
+        cleaned
     }
 }
 

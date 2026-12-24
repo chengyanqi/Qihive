@@ -131,6 +131,8 @@ pub enum BudgetScope {
     Worker(TaskId),
     /// Verifier（M1.3 使用；同时计入所在任务预算）
     Verifier { task_id: TaskId, attempt: u32 },
+    /// 上下文摘要压缩（M2.1；同时计入 Run 与可选的任务预算）
+    Compaction { task_id: Option<TaskId> },
 }
 
 /// 软阈值告警信息
@@ -182,6 +184,7 @@ struct LedgerInner {
     run_tokens: u64,
     planner_tokens: u64,
     verifier_tokens: u64,
+    compaction_tokens: u64,
     task_tokens: BTreeMap<TaskId, u64>,
     run_warn_70: bool,
     run_warn_90: bool,
@@ -206,6 +209,7 @@ impl BudgetLedger {
                 run_tokens: 0,
                 planner_tokens: 0,
                 verifier_tokens: 0,
+                compaction_tokens: 0,
                 task_tokens: BTreeMap::new(),
                 run_warn_70: false,
                 run_warn_90: false,
@@ -230,6 +234,25 @@ impl BudgetLedger {
         task_tokens: BTreeMap<TaskId, u64>,
         planner_tokens: u64,
         verifier_tokens: u64,
+    ) -> Self {
+        Self::restore_with_compaction(
+            budget,
+            run_tokens,
+            task_tokens,
+            planner_tokens,
+            verifier_tokens,
+            0,
+        )
+    }
+
+    /// 从持久化用量恢复账本（含 M2.1 上下文压缩用量）
+    pub fn restore_with_compaction(
+        budget: RunBudget,
+        run_tokens: u64,
+        task_tokens: BTreeMap<TaskId, u64>,
+        planner_tokens: u64,
+        verifier_tokens: u64,
+        compaction_tokens: u64,
     ) -> Self {
         let run_ratio = ratio(run_tokens, budget.max_total_tokens);
         let run_warn_70 = run_ratio >= WARN_SOFT_RATIO;
@@ -257,6 +280,7 @@ impl BudgetLedger {
                 run_tokens,
                 planner_tokens,
                 verifier_tokens,
+                compaction_tokens,
                 task_tokens,
                 run_warn_70,
                 run_warn_90,
@@ -319,6 +343,17 @@ impl BudgetLedger {
                 inner.verifier_tokens = inner.verifier_tokens.saturating_add(delta);
                 add_task_tokens(&mut inner.task_tokens, task_id, delta);
                 Some(task_id.clone())
+            }
+            BudgetScope::Compaction { task_id } => {
+                inner.run_tokens = inner.run_tokens.saturating_add(delta);
+                inner.compaction_tokens = inner.compaction_tokens.saturating_add(delta);
+                match task_id {
+                    Some(id) if !id.is_empty() => {
+                        add_task_tokens(&mut inner.task_tokens, id, delta);
+                        Some(id.clone())
+                    }
+                    _ => None,
+                }
             }
         };
         let run_used = inner.run_tokens;
@@ -407,13 +442,19 @@ impl BudgetLedger {
         self.lock().verifier_tokens
     }
 
-    /// Worker 已消耗 token（Run 总量扣除 Planner 与 Verifier）
+    /// 上下文摘要压缩已消耗 token（M2.1）
+    pub fn compaction_used(&self) -> u64 {
+        self.lock().compaction_tokens
+    }
+
+    /// Worker 已消耗 token（Run 总量扣除 Planner、Verifier 与上下文压缩）
     pub fn worker_used(&self) -> u64 {
         let inner = self.lock();
         inner
             .run_tokens
             .saturating_sub(inner.planner_tokens)
             .saturating_sub(inner.verifier_tokens)
+            .saturating_sub(inner.compaction_tokens)
     }
 
     /// 按角色统计的 token 用量快照
@@ -424,8 +465,10 @@ impl BudgetLedger {
             worker_tokens: inner
                 .run_tokens
                 .saturating_sub(inner.planner_tokens)
-                .saturating_sub(inner.verifier_tokens),
+                .saturating_sub(inner.verifier_tokens)
+                .saturating_sub(inner.compaction_tokens),
             verifier_tokens: inner.verifier_tokens,
+            compaction_tokens: inner.compaction_tokens,
         }
     }
 

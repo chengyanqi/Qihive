@@ -254,6 +254,220 @@ impl ModelProfileRegistry {
     }
 }
 
+/// Token 估算来源（M2.1）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenEstimateSource {
+    /// 纯字符类别启发式
+    Heuristic,
+    /// 已结合模型实际 usage 校准
+    Calibrated,
+    /// Provider 实际回报的 usage（非估算）
+    ProviderReported,
+}
+
+/// 单次估算结果
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TokenEstimate {
+    /// 估算 token 数（含安全余量）
+    pub tokens: u64,
+    /// 估算来源
+    pub source: TokenEstimateSource,
+}
+
+/// 某模型的在线校准时状态
+#[derive(Debug, Clone, Copy)]
+struct CalibrationState {
+    /// 估算放大系数（实际 / 估算的 EMA）
+    factor: f64,
+    /// 参与校准的样本数
+    samples: u64,
+    /// 最近一次误差比例（actual - estimated）/ estimated
+    last_error_ratio: f64,
+}
+
+/// 校准触发后的结果（用于可选事件与诊断）
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CalibrationUpdate {
+    /// 当前放大系数
+    pub factor: f64,
+    /// 最近一次误差比例
+    pub error_ratio: f64,
+    /// 累计样本数
+    pub samples: u64,
+}
+
+/// 每条消息固定开销（角色、分隔符等协议包装）
+const MESSAGE_OVERHEAD_TOKENS: u64 = 12;
+/// 每个工具定义固定开销
+const TOOL_DEF_OVERHEAD_TOKENS: u64 = 16;
+/// 校准 EMA 平滑系数
+const CALIBRATION_ALPHA: f64 = 0.3;
+
+/// Token 估算器：字符类别启发式 + 按模型在线校准 + 预检安全余量。
+///
+/// 设计上不引入大词表 tokenizer，避免二进制体积与启动开销；实际 `usage`
+/// 始终是预算账本的唯一真值，估算只用于上下文窗口预检与压缩触发。
+#[derive(Debug)]
+pub struct TokenEstimator {
+    calibration: std::sync::Mutex<HashMap<String, CalibrationState>>,
+    safety_ratio: f64,
+}
+
+impl TokenEstimator {
+    /// 创建估算器；`safety_ratio` 为预检安全余量（如 0.15 表示多估 15%）
+    pub fn new(safety_ratio: f64) -> Self {
+        Self {
+            calibration: std::sync::Mutex::new(HashMap::new()),
+            safety_ratio: safety_ratio.clamp(0.0, 2.0),
+        }
+    }
+
+    /// 预检安全余量
+    pub fn safety_ratio(&self) -> f64 {
+        self.safety_ratio
+    }
+
+    /// 估算一段纯文本的 token 数（不含安全余量）
+    pub fn estimate_text_tokens(text: &str) -> u64 {
+        let mut weight = 0.0_f64;
+        for ch in text.chars() {
+            weight += if ch.is_ascii() {
+                if ch.is_ascii_alphanumeric() || ch == ' ' || ch == '\t' {
+                    0.25
+                } else {
+                    0.5
+                }
+            } else if is_cjk(ch) {
+                0.9
+            } else {
+                0.6
+            };
+        }
+        weight.ceil() as u64
+    }
+
+    /// 估算单条消息的 token 数（不含安全余量与校准）
+    pub fn estimate_message_tokens(message: &crate::provider::ChatMessage) -> u64 {
+        let mut tokens = MESSAGE_OVERHEAD_TOKENS + Self::estimate_text_tokens(&message.content);
+        if let Some(id) = &message.tool_call_id {
+            tokens += Self::estimate_text_tokens(id);
+        }
+        for call in &message.tool_calls {
+            tokens += Self::estimate_text_tokens(&call.id)
+                + Self::estimate_text_tokens(&call.name)
+                + Self::estimate_text_tokens(&call.arguments);
+        }
+        tokens
+    }
+
+    /// 原始估算：系统提示词 + 工具定义 + 全部消息（未校准、无安全余量）
+    pub fn estimate_request_raw(
+        system: &str,
+        tools: &[crate::provider::ToolDefinition],
+        messages: &[crate::provider::ChatMessage],
+    ) -> u64 {
+        let mut tokens = Self::estimate_text_tokens(system);
+        for tool in tools {
+            let schema = serde_json::to_string(tool).unwrap_or_default();
+            tokens += TOOL_DEF_OVERHEAD_TOKENS + Self::estimate_text_tokens(&schema);
+        }
+        for message in messages {
+            tokens += Self::estimate_message_tokens(message);
+        }
+        tokens
+    }
+
+    /// 指定模型当前校准系数（未校准时为 1.0）
+    pub fn factor(&self, model: &str) -> f64 {
+        self.calibration
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(model)
+            .filter(|state| state.samples > 0)
+            .map(|state| state.factor)
+            .unwrap_or(1.0)
+    }
+
+    /// 估算一次请求的 token（含校准系数与安全余量）
+    pub fn estimate_request(
+        &self,
+        model: &str,
+        system: &str,
+        tools: &[crate::provider::ToolDefinition],
+        messages: &[crate::provider::ChatMessage],
+    ) -> TokenEstimate {
+        let raw = Self::estimate_request_raw(system, tools, messages) as f64;
+        let factor = self.factor(model);
+        let tokens = (raw * factor * (1.0 + self.safety_ratio)).ceil() as u64;
+        let calibrated = self
+            .calibration
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(model)
+            .map(|state| state.samples > 0)
+            .unwrap_or(false);
+        TokenEstimate {
+            tokens,
+            source: if calibrated {
+                TokenEstimateSource::Calibrated
+            } else {
+                TokenEstimateSource::Heuristic
+            },
+        }
+    }
+
+    /// 使用 Provider 实际回报的 input_tokens 更新某模型校准系数（EMA）。
+    ///
+    /// 返回 `None` 表示本次估算为 0 或实际为 0，无法校准。
+    pub fn calibrate(
+        &self,
+        model: &str,
+        estimated_input_tokens: u64,
+        actual_input_tokens: u64,
+    ) -> Option<CalibrationUpdate> {
+        if estimated_input_tokens == 0 || actual_input_tokens == 0 {
+            return None;
+        }
+        let ratio = actual_input_tokens as f64 / estimated_input_tokens as f64;
+        let error_ratio = ratio - 1.0;
+        let mut guard = self
+            .calibration
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let state = guard.entry(model.to_string()).or_insert(CalibrationState {
+            factor: 1.0,
+            samples: 0,
+            last_error_ratio: 0.0,
+        });
+        let target = ratio.clamp(0.2, 5.0);
+        state.factor = if state.samples == 0 {
+            target
+        } else {
+            state.factor * (1.0 - CALIBRATION_ALPHA) + target * CALIBRATION_ALPHA
+        };
+        state.factor = state.factor.clamp(0.2, 5.0);
+        state.samples = state.samples.saturating_add(1);
+        state.last_error_ratio = error_ratio;
+        Some(CalibrationUpdate {
+            factor: state.factor,
+            error_ratio,
+            samples: state.samples,
+        })
+    }
+}
+
+fn is_cjk(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3040..=0x30FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xF900..=0xFAFF
+            | 0xAC00..=0xD7AF
+    )
+}
+
 /// 反序列化可选价格：整数视为微美元；浮点或字符串视为 USD/Mtok 并转换为微美元
 fn deserialize_optional_price<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
 where

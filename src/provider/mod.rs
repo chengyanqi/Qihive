@@ -80,7 +80,8 @@ pub fn create_provider_with_options(
         ),
         ProviderKind::Anthropic => Arc::new(
             anthropic::AnthropicProvider::new(client, base_url, api_key, model)
-                .with_stream_idle_timeout(options.stream_idle_timeout),
+                .with_stream_idle_timeout(options.stream_idle_timeout)
+                .with_prompt_cache(options.prompt_cache),
         ),
     }
 }

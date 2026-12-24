@@ -40,6 +40,8 @@ pub const DEFAULT_STREAM_IDLE_TIMEOUT_SECS: u64 = 90;
 pub struct ProviderRuntimeOptions {
     /// 流式读取空闲超时；None 表示关闭
     pub stream_idle_timeout: Option<std::time::Duration>,
+    /// 是否启用 Prompt 缓存（Anthropic 显式 `cache_control`）
+    pub prompt_cache: bool,
 }
 
 impl Default for ProviderRuntimeOptions {
@@ -48,6 +50,7 @@ impl Default for ProviderRuntimeOptions {
             stream_idle_timeout: Some(std::time::Duration::from_secs(
                 DEFAULT_STREAM_IDLE_TIMEOUT_SECS,
             )),
+            prompt_cache: false,
         }
     }
 }
@@ -61,6 +64,13 @@ impl ProviderRuntimeOptions {
             } else {
                 Some(std::time::Duration::from_secs(secs))
             },
+            prompt_cache: false,
         }
+    }
+
+    /// 设置是否启用 Prompt 缓存
+    pub fn with_prompt_cache(mut self, prompt_cache: bool) -> Self {
+        self.prompt_cache = prompt_cache;
+        self
     }
 }

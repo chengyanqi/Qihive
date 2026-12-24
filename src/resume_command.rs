@@ -130,6 +130,8 @@ pub async fn run_resume_command(args: &ResumeArgs, root: &Cli, home: &Path) -> A
     let ResumeContext {
         config,
         worker_provider,
+        summarizer_provider,
+        run_dir_path,
         ledger,
         budget,
         run_meta,
@@ -172,7 +174,12 @@ pub async fn run_resume_command(args: &ResumeArgs, root: &Cli, home: &Path) -> A
         config.max_output_tokens,
     )
     .with_budget(ledger.clone())
-    .with_audit(audit.clone());
+    .with_audit(audit.clone())
+    .with_context(crate::cluster::worker::worker_context_options(
+        &config,
+        summarizer_provider,
+        run_dir_path,
+    ));
     let worktrees: Arc<dyn WorktreeManager> = Arc::new(GitWorktreeManager::new(home));
     let scheduler = DagScheduler::new(
         worker,
@@ -272,6 +279,8 @@ pub async fn run_resume_command(args: &ResumeArgs, root: &Cli, home: &Path) -> A
 struct ResumeContext {
     config: AppConfig,
     worker_provider: Arc<dyn crate::provider::Provider>,
+    summarizer_provider: Arc<dyn crate::provider::Provider>,
+    run_dir_path: PathBuf,
     ledger: Arc<BudgetLedger>,
     budget: crate::cluster::RunBudget,
     run_meta: RunMeta,
@@ -315,12 +324,14 @@ fn build_resume_context(
         let guard = lock_store(store);
         reconstruct_budget_inputs(&guard, plan)?
     };
-    let ledger = BudgetLedger::restore(
+    let compaction_tokens = snapshot.compaction_tokens;
+    let ledger = BudgetLedger::restore_with_compaction(
         budget.clone(),
         run_tokens,
         task_tokens,
         planner_tokens,
         verifier_tokens,
+        compaction_tokens,
     );
     if let Some(extra) = args.extend_budget {
         budget.max_total_tokens = ledger.extend_run_budget(extra);
@@ -387,7 +398,14 @@ fn build_resume_context(
         detected_commands,
         verifier_max_tokens: effective_budget.verifier_max_tokens,
     };
-    let verifier = build_verifier_for_mode(verify_mode, &config, home, providers.verifier.clone());
+    let verifier = build_verifier_for_mode(
+        verify_mode,
+        &config,
+        home,
+        &run_dir_path,
+        providers.verifier.clone(),
+        providers.summarizer.clone(),
+    );
     let mut updated_snapshot = snapshot.clone();
     updated_snapshot.meta = run_meta.clone();
     updated_snapshot.status = RunStatus::Running;
@@ -403,6 +421,7 @@ fn build_resume_context(
     updated_snapshot.verifier_model = Some(config.verifier_model.clone());
     updated_snapshot.planner_tokens = planner_tokens;
     updated_snapshot.verifier_tokens = verifier_tokens;
+    updated_snapshot.compaction_tokens = compaction_tokens;
     let started_at_unix = updated_snapshot.started_at_unix.unwrap_or_else(now_unix);
     updated_snapshot.started_at_unix = Some(started_at_unix);
     {
@@ -413,6 +432,8 @@ fn build_resume_context(
     Ok(ResumeContext {
         config,
         worker_provider: providers.worker,
+        summarizer_provider: providers.summarizer,
+        run_dir_path,
         ledger: Arc::new(ledger),
         budget: effective_budget,
         run_meta,
@@ -467,6 +488,18 @@ fn resolve_resume_config(
     merged.heartbeat_interval_secs = args
         .heartbeat_interval_secs
         .or(root.heartbeat_interval_secs);
+    merged.context_mode = args.context_mode.or(root.context_mode);
+    merged.context_window = args.context_window.or(root.context_window);
+    merged.compact_trigger_ratio = args.compact_trigger_ratio.or(root.compact_trigger_ratio);
+    merged.keep_recent_turns = args.keep_recent_turns.or(root.keep_recent_turns);
+    merged.tool_output_spill_bytes = args
+        .tool_output_spill_bytes
+        .or(root.tool_output_spill_bytes);
+    merged.summarizer_model = args
+        .summarizer_model
+        .clone()
+        .or_else(|| root.summarizer_model.clone());
+    merged.no_context_compaction = args.no_context_compaction || root.no_context_compaction;
     merged.cwd = Some(repo_root.to_path_buf());
     merged.prompt.clear();
     merged.resume = None;
@@ -480,7 +513,9 @@ fn build_verifier_for_mode(
     mode: VerifyMode,
     config: &AppConfig,
     home: &Path,
+    run_dir: &Path,
     provider: Arc<dyn crate::provider::Provider>,
+    summarizer: Arc<dyn crate::provider::Provider>,
 ) -> Arc<dyn Verifier> {
     let mut composite = CompositeVerifier::new(mode);
     if matches!(mode, VerifyMode::Auto | VerifyMode::Llm) {
@@ -489,7 +524,12 @@ fn build_verifier_for_mode(
             config.provider.label(),
             config.verifier_model.clone(),
             home.to_path_buf(),
-        );
+        )
+        .with_context(crate::cluster::verifier::verifier_context_options(
+            config,
+            summarizer,
+            run_dir.to_path_buf(),
+        ));
         composite = composite.with_llm(Arc::new(llm));
     }
     Arc::new(composite)

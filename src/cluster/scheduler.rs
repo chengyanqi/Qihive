@@ -2391,6 +2391,7 @@ impl DagScheduler {
                 merge_strategy: self.merge_strategy,
                 planner_tokens: self.ledger.planner_used(),
                 verifier_tokens: self.ledger.verifier_used(),
+                compaction_tokens: self.ledger.compaction_used(),
                 ..snapshot_defaults
             };
             guard.save_run(&run_snapshot)?;

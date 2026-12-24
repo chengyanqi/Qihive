@@ -121,6 +121,16 @@ fn handle_connection(
         None => return Ok(()),
     };
     let model = request_model(&request);
+    if is_compaction_request(protocol, &request) {
+        config.log(&format!(
+            "[mock] role=summarizer protocol={protocol:?} model={model} tools=submit_compaction_summary"
+        ));
+        let chunks = match protocol {
+            Protocol::OpenAi => build_openai_compaction_chunks(),
+            Protocol::Anthropic => build_anthropic_compaction_chunks(),
+        };
+        return write_sse_chunks(stream, &chunks);
+    }
     if is_planner_request(protocol, &request) {
         config.log(&format!(
             "[mock] role=planner protocol={protocol:?} model={model} tools=submit_plan"
@@ -182,6 +192,128 @@ fn write_sse_chunks(stream: &mut TcpStream, chunks: &[String]) -> io::Result<()>
         sleep(Duration::from_millis(35));
     }
     Ok(())
+}
+
+fn is_compaction_request(protocol: Protocol, request: &Value) -> bool {
+    let Some(tools) = request.get("tools").and_then(Value::as_array) else {
+        return false;
+    };
+    match protocol {
+        Protocol::OpenAi => tools.iter().any(|tool| {
+            tool.pointer("/function/name").and_then(Value::as_str)
+                == Some("submit_compaction_summary")
+        }),
+        Protocol::Anthropic => tools.iter().any(|tool| {
+            tool.get("name").and_then(Value::as_str) == Some("submit_compaction_summary")
+        }),
+    }
+}
+
+fn compaction_summary_argument() -> String {
+    json!({
+        "goal_and_constraints": "演示：为 Qihive 添加示例功能，并通过校验",
+        "progress": ["已创建示例文件", "已完成编辑与读取"],
+        "files_touched": [{"path": "qihive-demo.txt", "note": "示例文件", "changed": true}],
+        "decisions": ["保持演示步骤简洁"],
+        "open_issues": [],
+        "errors_and_fixes": [],
+        "pinned_snippets": ["最终需汇报修改的文件和验证结果"]
+    })
+    .to_string()
+}
+
+fn build_openai_compaction_chunks() -> Vec<String> {
+    let argument_text = compaction_summary_argument();
+    let mut chunks = vec![
+        sse_data(json!({
+            "choices": [{"index": 0, "delta": {"role": "assistant", "content": "开始压缩历史。"}}]
+        })),
+        sse_data(json!({
+            "choices": [{"index": 0, "delta": {"tool_calls": [{
+                "index": 0,
+                "id": "call_compact_demo",
+                "type": "function",
+                "function": {"name": "submit_compaction_summary", "arguments": ""}
+            }]}}]
+        })),
+    ];
+    let parts = split_text(&argument_text, (argument_text.chars().count() / 2).max(1));
+    for part in &parts {
+        chunks.push(sse_data(json!({
+            "choices": [{"index": 0, "delta": {"tool_calls": [{
+                "index": 0,
+                "function": {"arguments": part}
+            }]}}]
+        })));
+    }
+    chunks.push(sse_data(json!({
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]
+    })));
+    chunks.push(sse_data(json!({
+        "choices": [],
+        "usage": {"prompt_tokens": 180, "completion_tokens": 60}
+    })));
+    chunks.push("data: [DONE]\n\n".to_string());
+    chunks
+}
+
+fn build_anthropic_compaction_chunks() -> Vec<String> {
+    let argument_text = compaction_summary_argument();
+    let mut chunks = Vec::new();
+    chunks.push(sse_event(
+        "message_start",
+        json!({
+            "type": "message_start",
+            "message": {
+                "id": "msg_compact_demo",
+                "type": "message",
+                "role": "assistant",
+                "content": [],
+                "model": "mock-claude",
+                "stop_reason": null,
+                "stop_sequence": null,
+                "usage": {"input_tokens": 190, "output_tokens": 1}
+            }
+        }),
+    ));
+    chunks.push(sse_event(
+        "content_block_start",
+        json!({
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {
+                "type": "tool_use",
+                "id": "toolu_compact_demo",
+                "name": "submit_compaction_summary",
+                "input": {}
+            }
+        }),
+    ));
+    let parts = split_text(&argument_text, (argument_text.chars().count() / 2).max(1));
+    for part in &parts {
+        chunks.push(sse_event(
+            "content_block_delta",
+            json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "input_json_delta", "partial_json": part}
+            }),
+        ));
+    }
+    chunks.push(sse_event(
+        "content_block_stop",
+        json!({"type": "content_block_stop", "index": 0}),
+    ));
+    chunks.push(sse_event(
+        "message_delta",
+        json!({
+            "type": "message_delta",
+            "delta": {"stop_reason": "tool_use", "stop_sequence": null},
+            "usage": {"output_tokens": 60}
+        }),
+    ));
+    chunks.push(sse_event("message_stop", json!({"type": "message_stop"})));
+    chunks
 }
 
 fn is_planner_request(protocol: Protocol, request: &Value) -> bool {

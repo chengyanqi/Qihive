@@ -230,6 +230,41 @@ impl ClusterTaskView {
                 }
             }
             AgentEvent::Usage { .. } => {}
+            AgentEvent::ContextCompactionStarted { before_tokens, .. } => {
+                seal_streaming_items(&mut self.items);
+                self.items.push(ChatItem::Notice {
+                    text: format!("开始压缩历史上下文（当前约 {before_tokens} token）"),
+                });
+            }
+            AgentEvent::ContextCompactionFinished {
+                before_tokens,
+                after_tokens,
+                degraded,
+                reason,
+                ..
+            } => {
+                seal_streaming_items(&mut self.items);
+                let suffix = if degraded {
+                    format!("（已降级：{}）", reason.as_deref().unwrap_or("确定性回退"))
+                } else {
+                    String::new()
+                };
+                self.items.push(ChatItem::Notice {
+                    text: format!(
+                        "历史上下文压缩完成：{before_tokens} → {after_tokens} token{suffix}"
+                    ),
+                });
+            }
+            AgentEvent::ToolOutputSpilled {
+                output_id,
+                tool,
+                bytes,
+                ..
+            } => {
+                self.items.push(ChatItem::Notice {
+                    text: format!("工具 {tool} 输出已落盘：{output_id}（{bytes} 字节）"),
+                });
+            }
             AgentEvent::Error { message } => {
                 seal_streaming_items(&mut self.items);
                 self.items.push(ChatItem::Error { text: message });
@@ -731,6 +766,44 @@ impl ClusterAppState {
                     truncate_chars(command, 100)
                 ));
             }
+            ClusterEvent::ContextCompactionStarted {
+                task_id,
+                before_tokens,
+                ..
+            } => {
+                self.push_log(format!(
+                    "上下文压缩开始：[{task_id}] 当前约 {before_tokens} token"
+                ));
+            }
+            ClusterEvent::ContextCompactionFinished {
+                task_id,
+                checkpoint_id,
+                before_tokens,
+                after_tokens,
+                degraded,
+                reason,
+                ..
+            } => {
+                let suffix = if *degraded {
+                    format!("（已降级：{}）", reason.as_deref().unwrap_or("确定性回退"))
+                } else {
+                    String::new()
+                };
+                self.push_log(format!(
+                    "上下文压缩完成：[{task_id}] {checkpoint_id} {before_tokens} → {after_tokens} token{suffix}"
+                ));
+            }
+            ClusterEvent::ToolOutputSpilled {
+                task_id,
+                output_id,
+                tool,
+                bytes,
+                ..
+            } => {
+                self.push_log(format!(
+                    "工具输出落盘：[{task_id}] {tool} → {output_id}（{bytes} 字节）"
+                ));
+            }
             ClusterEvent::Error {
                 scope,
                 code,
@@ -766,12 +839,13 @@ impl ClusterAppState {
             view.error = task.error.clone();
         }
         self.push_log(format!(
-            "Run 结束：{}（{} tokens：Planner {} / Worker {} / Verifier {}）",
+            "Run 结束：{}（{} tokens：Planner {} / Worker {} / Verifier {} / Compaction {}）",
             summary.status.label(),
             summary.total_tokens,
             summary.role_usage.planner_tokens,
             summary.role_usage.worker_tokens,
-            summary.role_usage.verifier_tokens
+            summary.role_usage.verifier_tokens,
+            summary.role_usage.compaction_tokens
         ));
         if let Some(merge) = &summary.merge {
             if merge.has_conflicts() {
@@ -2158,6 +2232,7 @@ mod tests {
                 planner_tokens: 100,
                 worker_tokens: 300,
                 verifier_tokens: 20,
+                compaction_tokens: 0,
             },
             merge: None,
             integration_branch: None,
@@ -2300,6 +2375,7 @@ mod tests {
             merge_strategy: crate::cluster::MergeStrategy::None,
             planner_tokens: 0,
             verifier_tokens: 0,
+            compaction_tokens: 0,
             format_version: Some(crate::cluster::RUN_FORMAT_VERSION),
             router_mode: Default::default(),
             summarizer_model: None,

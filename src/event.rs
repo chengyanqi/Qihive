@@ -110,6 +110,41 @@ pub enum AgentEvent {
         total_input_tokens: u64,
         total_output_tokens: u64,
     },
+    /// 上下文压缩开始（M2.1）
+    ContextCompactionStarted {
+        #[serde(default)]
+        task_id: Option<String>,
+        trigger_ratio: f32,
+        before_tokens: u64,
+        available_window: u64,
+    },
+    /// 上下文压缩完成（M2.1）
+    ContextCompactionFinished {
+        #[serde(default)]
+        task_id: Option<String>,
+        checkpoint_id: String,
+        strategy: crate::context::CompactionStrategy,
+        before_tokens: u64,
+        after_tokens: u64,
+        summarized_messages: usize,
+        degraded: bool,
+        reason: Option<String>,
+        tokens_used: u64,
+        duration_ms: u64,
+        #[serde(default)]
+        input_tokens: u64,
+        #[serde(default)]
+        output_tokens: u64,
+    },
+    /// 工具大输出已落盘并替换为预览信封（M2.1）
+    ToolOutputSpilled {
+        #[serde(default)]
+        task_id: Option<String>,
+        output_id: String,
+        tool: String,
+        bytes: u64,
+        preview_chars: usize,
+    },
     /// 本轮出现错误（中文提示）
     Error { message: String },
     /// 本轮结束（无论成功、取消或出错都会触发一次）

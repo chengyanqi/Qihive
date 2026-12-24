@@ -58,6 +58,151 @@ pub struct FileConfig {
     pub audit: Option<AuditSection>,
     /// 可观测性配置（M2.0）：`[observability]`
     pub observability: Option<ObservabilitySection>,
+    /// 上下文引擎配置（M2.1）：`[context]`
+    pub context: Option<ContextSection>,
+}
+
+/// `[context]` 配置段（M2.1）
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ContextSection {
+    pub mode: Option<String>,
+    pub compact_trigger_ratio: Option<f64>,
+    pub compact_target_ratio: Option<f64>,
+    pub keep_recent_turns: Option<usize>,
+    pub estimate_safety_ratio: Option<f64>,
+    pub max_compactions_per_request: Option<usize>,
+    pub tool_output_spill_bytes: Option<usize>,
+    pub tool_output_preview_chars: Option<usize>,
+    pub max_inline_tool_result_chars: Option<usize>,
+    pub max_spill_files_per_task: Option<usize>,
+    pub summarizer_model: Option<String>,
+    pub summarizer_max_output_tokens: Option<u32>,
+    pub summarizer_timeout_secs: Option<u64>,
+    pub summarizer_max_retries: Option<u32>,
+    pub context_window: Option<u64>,
+    pub max_output_tokens: Option<u32>,
+}
+
+impl ContextSection {
+    /// 合并文件配置、环境变量与 CLI，并校验上下文配置
+    pub fn resolve(
+        &self,
+        cli: &Cli,
+        env: EnvReader<'_>,
+    ) -> AppResult<crate::context::ContextConfig> {
+        let mut config = crate::context::ContextConfig::default();
+        if let Some(mode) = self.mode.as_deref() {
+            config.mode = crate::context::ContextMode::parse(mode).ok_or_else(|| {
+                AppError::msg(format!(
+                    "context.mode 不合法：{mode}（可选 managed 或 legacy）"
+                ))
+            })?;
+        }
+        if let Some(value) = self.compact_trigger_ratio {
+            config.compact_trigger_ratio = value;
+        }
+        if let Some(value) = self.compact_target_ratio {
+            config.compact_target_ratio = value;
+        }
+        if let Some(value) = self.keep_recent_turns {
+            config.keep_recent_turns = value;
+        }
+        if let Some(value) = self.estimate_safety_ratio {
+            config.estimate_safety_ratio = value;
+        }
+        if let Some(value) = self.max_compactions_per_request {
+            config.max_compactions_per_request = value;
+        }
+        if let Some(value) = self.tool_output_spill_bytes {
+            config.tool_output_spill_bytes = value;
+        }
+        if let Some(value) = self.tool_output_preview_chars {
+            config.tool_output_preview_chars = value;
+        }
+        if let Some(value) = self.max_inline_tool_result_chars {
+            config.max_inline_tool_result_chars = value;
+        }
+        if let Some(value) = self.max_spill_files_per_task {
+            config.max_spill_files_per_task = value;
+        }
+        if let Some(value) = self.summarizer_model.as_deref() {
+            config.summarizer_model = value.trim().to_string();
+        }
+        if let Some(value) = self.summarizer_max_output_tokens {
+            config.summarizer_max_output_tokens = value;
+        }
+        if let Some(value) = self.summarizer_timeout_secs {
+            config.summarizer_timeout_secs = value;
+        }
+        if let Some(value) = self.summarizer_max_retries {
+            config.summarizer_max_retries = value;
+        }
+        if let Some(value) = self.context_window {
+            config.context_window_override = Some(value);
+        }
+        if let Some(value) = self.max_output_tokens {
+            config.max_output_tokens_override = Some(value);
+        }
+
+        // 环境变量覆盖（CLI 优先级最高）
+        if let Some(raw) = env_non_empty(env, "QIHIVE_CONTEXT_MODE") {
+            config.mode = crate::context::ContextMode::parse(&raw).ok_or_else(|| {
+                AppError::msg(format!(
+                    "环境变量 QIHIVE_CONTEXT_MODE 的值不合法：{raw}（可选 managed 或 legacy）"
+                ))
+            })?;
+        }
+        if let Some(raw) = env_non_empty(env, "QIHIVE_CONTEXT_WINDOW") {
+            let value = raw.parse::<u64>().map_err(|_| {
+                AppError::msg(format!(
+                    "环境变量 QIHIVE_CONTEXT_WINDOW 的值不合法：{raw}（应为正整数）"
+                ))
+            })?;
+            config.context_window_override = Some(value);
+        }
+        if let Some(raw) = env_non_empty(env, "QIHIVE_SUMMARIZER_MODEL") {
+            config.summarizer_model = raw.trim().to_string();
+        }
+        if let Some(raw) = env_non_empty(env, "QIHIVE_KEEP_RECENT_TURNS") {
+            config.keep_recent_turns = raw.parse::<usize>().map_err(|_| {
+                AppError::msg(format!(
+                    "环境变量 QIHIVE_KEEP_RECENT_TURNS 的值不合法：{raw}（应为非负整数）"
+                ))
+            })?;
+        }
+        if let Some(raw) = env_non_empty(env, "QIHIVE_TOOL_OUTPUT_SPILL_BYTES") {
+            config.tool_output_spill_bytes = raw.parse::<usize>().map_err(|_| {
+                AppError::msg(format!(
+                    "环境变量 QIHIVE_TOOL_OUTPUT_SPILL_BYTES 的值不合法：{raw}（应为非负整数）"
+                ))
+            })?;
+        }
+
+        if let Some(mode) = cli.context_mode {
+            config.mode = mode;
+        }
+        if let Some(value) = cli.context_window {
+            config.context_window_override = Some(value);
+        }
+        if let Some(value) = cli.compact_trigger_ratio {
+            config.compact_trigger_ratio = value;
+        }
+        if let Some(value) = cli.keep_recent_turns {
+            config.keep_recent_turns = value;
+        }
+        if let Some(value) = cli.tool_output_spill_bytes {
+            config.tool_output_spill_bytes = value;
+        }
+        if let Some(value) = cli.summarizer_model.as_deref() {
+            config.summarizer_model = value.trim().to_string();
+        }
+        if cli.no_context_compaction {
+            config.max_compactions_per_request = 0;
+        }
+        config.validate()?;
+        Ok(config)
+    }
 }
 
 /// `[provider_runtime]` 配置段（M2.0）
@@ -238,6 +383,8 @@ pub struct AppConfig {
     pub audit: AuditConfig,
     /// 可观测性配置（M2.0）
     pub observability: ObservabilityConfig,
+    /// 上下文引擎配置（M2.1）
+    pub context: crate::context::ContextConfig,
 }
 
 impl AppConfig {
@@ -398,6 +545,7 @@ pub fn resolve_config(
         env_non_empty(env, "QIHIVE_LOG"),
         env_non_empty(env, "QIHIVE_LOG_FORMAT"),
     )?;
+    let context = file.context.clone().unwrap_or_default().resolve(cli, env)?;
 
     Ok(AppConfig {
         provider,
@@ -422,6 +570,7 @@ pub fn resolve_config(
         durability,
         audit,
         observability,
+        context,
     })
 }
 

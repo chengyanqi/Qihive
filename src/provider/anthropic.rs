@@ -27,6 +27,15 @@ pub fn endpoint_url(base_url: &str) -> String {
 
 /// 把统一请求转换为 Anthropic Messages API 请求体
 pub fn build_request_body(model: &str, request: &ChatRequest) -> Value {
+    build_request_body_with_cache(model, request, false)
+}
+
+/// 把统一请求转换为 Anthropic Messages API 请求体，并按需添加 Prompt 缓存断点
+pub fn build_request_body_with_cache(
+    model: &str,
+    request: &ChatRequest,
+    enable_prompt_cache: bool,
+) -> Value {
     let mut messages: Vec<Value> = Vec::new();
     let mut last_was_tool_result = false;
     for message in &request.messages {
@@ -69,10 +78,18 @@ pub fn build_request_body(model: &str, request: &ChatRequest) -> Value {
         "messages": messages,
     });
     if !request.system.trim().is_empty() {
-        body["system"] = json!(request.system);
+        if enable_prompt_cache {
+            body["system"] = json!([{
+                "type": "text",
+                "text": request.system,
+                "cache_control": {"type": "ephemeral"},
+            }]);
+        } else {
+            body["system"] = json!(request.system);
+        }
     }
     if !request.tools.is_empty() {
-        let tools: Vec<Value> = request
+        let mut tools: Vec<Value> = request
             .tools
             .iter()
             .map(|tool| {
@@ -83,6 +100,11 @@ pub fn build_request_body(model: &str, request: &ChatRequest) -> Value {
                 })
             })
             .collect();
+        if enable_prompt_cache {
+            if let Some(last) = tools.last_mut() {
+                last["cache_control"] = json!({"type": "ephemeral"});
+            }
+        }
         body["tools"] = Value::Array(tools);
     }
     if let Some(choice) = &request.tool_choice {
@@ -452,6 +474,7 @@ pub struct AnthropicProvider {
     api_key: String,
     model: String,
     stream_idle_timeout: Option<Duration>,
+    prompt_cache: bool,
 }
 
 impl AnthropicProvider {
@@ -468,12 +491,19 @@ impl AnthropicProvider {
             api_key: api_key.into(),
             model: model.into(),
             stream_idle_timeout: Some(Duration::from_secs(DEFAULT_STREAM_IDLE_TIMEOUT_SECS)),
+            prompt_cache: false,
         }
     }
 
     /// 设置流式读取空闲超时（None 表示关闭）
     pub fn with_stream_idle_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.stream_idle_timeout = timeout;
+        self
+    }
+
+    /// 设置是否启用 Prompt 缓存断点
+    pub fn with_prompt_cache(mut self, prompt_cache: bool) -> Self {
+        self.prompt_cache = prompt_cache;
         self
     }
 }
@@ -489,7 +519,7 @@ impl Provider for AnthropicProvider {
 
     fn stream_chat(&self, request: ChatRequest) -> ProviderStream {
         let url = endpoint_url(&self.base_url);
-        let body = build_request_body(&self.model, &request);
+        let body = build_request_body_with_cache(&self.model, &request, self.prompt_cache);
         let headers = vec![
             ("x-api-key".to_string(), self.api_key.clone()),
             ("anthropic-version".to_string(), "2023-06-01".to_string()),

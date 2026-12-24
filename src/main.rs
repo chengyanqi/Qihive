@@ -11,6 +11,9 @@ use qihive::config::{
     config_file_path, load_file_config, missing_api_key_message, process_env_map, resolve_config,
     AppConfig,
 };
+use qihive::context::{
+    CheckpointStore, ContextEngine, ContextMode, OutputSpillStore, TokenEstimator,
+};
 use qihive::diff_command::run_diff_command;
 use qihive::error::{AppError, AppResult};
 use qihive::plan_command::run_plan_command;
@@ -94,14 +97,37 @@ async fn launch(config: AppConfig) -> AppResult<i32> {
         .filter(|key| !key.trim().is_empty())
         .ok_or_else(|| AppError::msg(missing_api_key_message(config.provider)))?;
     let client = build_http_client().map_err(AppError::msg)?;
+    let runtime_options = config.provider_runtime_options();
     let provider = create_provider_with_options(
-        client,
+        client.clone(),
         config.provider,
         &config.base_url,
         &api_key,
         &config.model,
-        config.provider_runtime_options(),
+        runtime_options
+            .with_prompt_cache(config.model_profile(&config.model).supports_prompt_cache),
     );
+    let summarizer_model = if config.context.summarizer_model.trim().is_empty() {
+        config.model.clone()
+    } else {
+        config.context.summarizer_model.trim().to_string()
+    };
+    let summarizer_provider = if summarizer_model == config.model {
+        provider.clone()
+    } else {
+        create_provider_with_options(
+            client,
+            config.provider,
+            &config.base_url,
+            &api_key,
+            &summarizer_model,
+            runtime_options.with_prompt_cache(
+                config
+                    .model_profile(&summarizer_model)
+                    .supports_prompt_cache,
+            ),
+        )
+    };
     let audit = Arc::new(AuditLogger::new(
         None,
         Some(&config.home_dir),
@@ -129,6 +155,30 @@ async fn launch(config: AppConfig) -> AppResult<i32> {
     let session_id = session.id().to_string();
     let input_tokens = session.input_tokens;
     let output_tokens = session.output_tokens;
+    let context_engine = if config.context.mode == ContextMode::Managed {
+        let session_root = config.home_dir.join("sessions").join(&session_id);
+        let spill = Arc::new(
+            OutputSpillStore::new(session_root.join("outputs"), config.context.spill_config())
+                .with_max_files(config.context.max_spill_files_per_task),
+        );
+        let estimator = Arc::new(TokenEstimator::new(config.context.estimate_safety_ratio));
+        let mut engine = ContextEngine::new(
+            config.context.clone(),
+            config.model_profile(&config.model),
+            config.model.clone(),
+            estimator,
+            None,
+        )
+        .with_spill(spill)
+        .with_checkpoint_store(CheckpointStore::new(session_root.join("context")))
+        .with_summarizer(summarizer_provider, summarizer_model);
+        if config.context.max_compactions_per_request == 0 {
+            engine = engine.without_compaction();
+        }
+        Some(Arc::new(engine))
+    } else {
+        None
+    };
 
     if config.print {
         let prompt = collect_print_prompt(&config.prompt)?;
@@ -140,6 +190,9 @@ async fn launch(config: AppConfig) -> AppResult<i32> {
         let mut agent = SingleAgent::new(provider, tools, agent_config, permission)
             .with_session(session)
             .with_audit(audit.clone());
+        if let Some(engine) = context_engine {
+            agent = agent.with_context_engine(engine);
+        }
         return run_print(&mut agent, prompt).await;
     }
 
@@ -149,9 +202,12 @@ async fn launch(config: AppConfig) -> AppResult<i32> {
     } else {
         PermissionMode::Ask(approvals.clone())
     };
-    let agent = SingleAgent::new(provider, tools, agent_config, permission)
+    let mut agent = SingleAgent::new(provider, tools, agent_config, permission)
         .with_session(session)
         .with_audit(audit);
+    if let Some(engine) = context_engine {
+        agent = agent.with_context_engine(engine);
+    }
     let status = StatusInfo {
         provider: config.provider.label().to_string(),
         model: config.model.clone(),

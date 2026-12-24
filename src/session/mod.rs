@@ -1,6 +1,6 @@
 //! 会话持久化：事件以 JSONL 追加写入 `~/.qihive/sessions/<id>/events.jsonl`。
 //!
-//! 记录三类事件：会话元信息（首行）、对话消息、累计 token 用量。
+//! 记录会话元信息（首行）、对话消息、累计 token 用量与上下文压缩检查点（v2）。
 //! JSONL 追加写入天然支持崩溃恢复：恢复时若最后一行是不完整 JSON 会被忽略。
 
 use std::fs::{self, File, OpenOptions};
@@ -18,11 +18,12 @@ use crate::util::{
 };
 
 /// 会话文件格式版本
-pub const SESSION_FORMAT_VERSION: u32 = 1;
+pub const SESSION_FORMAT_VERSION: u32 = 2;
 
 /// JSONL 中的单条事件
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum SessionEvent {
     /// 会话元信息，始终为第一行
     SessionMeta {
@@ -40,6 +41,13 @@ pub enum SessionEvent {
         input_tokens: u64,
         output_tokens: u64,
     },
+    /// 上下文压缩检查点（v2，M2.1）
+    ContextCompaction {
+        checkpoint: crate::context::CompactionCheckpoint,
+    },
+    /// 未知事件类型（向前兼容：忽略而不导致会话损坏）
+    #[serde(other)]
+    Unknown,
 }
 
 /// 会话元信息
@@ -59,6 +67,8 @@ pub struct Session {
     pub messages: Vec<ChatMessage>,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    /// 历史压缩检查点（按写入顺序）
+    pub checkpoints: Vec<crate::context::CompactionCheckpoint>,
     path: PathBuf,
     file: File,
 }
@@ -97,6 +107,7 @@ impl Session {
             messages: Vec::new(),
             input_tokens: 0,
             output_tokens: 0,
+            checkpoints: Vec::new(),
             path,
             file,
         };
@@ -136,6 +147,7 @@ impl Session {
             messages: loaded.messages,
             input_tokens: loaded.input_tokens,
             output_tokens: loaded.output_tokens,
+            checkpoints: loaded.checkpoints,
             path,
             file,
         })
@@ -157,6 +169,26 @@ impl Session {
         self.write_line(&line)?;
         self.messages.push(message.clone());
         Ok(())
+    }
+
+    /// 追加历史压缩检查点事件并刷新到磁盘
+    pub fn append_compaction(
+        &mut self,
+        checkpoint: &crate::context::CompactionCheckpoint,
+    ) -> AppResult<()> {
+        let event = SessionEvent::ContextCompaction {
+            checkpoint: checkpoint.clone(),
+        };
+        let line = serde_json::to_string(&event)
+            .map_err(|err| AppError::msg(format!("序列化压缩检查点失败：{err}")))?;
+        self.write_line(&line)?;
+        self.checkpoints.push(checkpoint.clone());
+        Ok(())
+    }
+
+    /// 最近一次压缩检查点
+    pub fn latest_checkpoint(&self) -> Option<&crate::context::CompactionCheckpoint> {
+        self.checkpoints.last()
     }
 
     /// 追加累计用量快照并刷新到磁盘
@@ -211,6 +243,7 @@ struct LoadedEvents {
     messages: Vec<ChatMessage>,
     input_tokens: u64,
     output_tokens: u64,
+    checkpoints: Vec<crate::context::CompactionCheckpoint>,
 }
 
 /// 打开会话时对文件尾部的修复动作：保证后续追加不会产生损坏的中间行
@@ -253,6 +286,7 @@ fn parse_events(text: &str, path: &Path) -> AppResult<(LoadedEvents, TailRepair)
     let mut messages = Vec::new();
     let mut input_tokens = 0;
     let mut output_tokens = 0;
+    let mut checkpoints = Vec::new();
     let mut repair = TailRepair::None;
 
     for (index, raw_line) in lines.iter().enumerate() {
@@ -305,6 +339,8 @@ fn parse_events(text: &str, path: &Path) -> AppResult<(LoadedEvents, TailRepair)
                 input_tokens = input;
                 output_tokens = output;
             }
+            SessionEvent::ContextCompaction { checkpoint } => checkpoints.push(checkpoint),
+            SessionEvent::Unknown => {}
         }
     }
     let meta = meta.ok_or_else(|| {
@@ -316,12 +352,20 @@ fn parse_events(text: &str, path: &Path) -> AppResult<(LoadedEvents, TailRepair)
     if matches!(repair, TailRepair::None) && !text.is_empty() && !text.ends_with('\n') {
         repair = TailRepair::AppendNewline;
     }
+    // 校验检查点：摘要完整且范围不越界，否则丢弃（损坏检查点不阻断会话恢复）
+    let message_count = messages.len();
+    checkpoints.retain(|checkpoint| {
+        checkpoint.to_message_index <= message_count
+            && checkpoint.from_message_index <= checkpoint.to_message_index
+            && !checkpoint.summary.goal_and_constraints.trim().is_empty()
+    });
     Ok((
         LoadedEvents {
             meta,
             messages,
             input_tokens,
             output_tokens,
+            checkpoints,
         },
         repair,
     ))

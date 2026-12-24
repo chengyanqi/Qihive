@@ -238,6 +238,39 @@ impl AppState {
                 self.status.input_tokens = total_input_tokens;
                 self.status.output_tokens = total_output_tokens;
             }
+            AgentEvent::ContextCompactionStarted { before_tokens, .. } => {
+                self.items.push(ChatItem::Notice {
+                    text: format!("开始压缩历史上下文（当前约 {before_tokens} token）"),
+                });
+            }
+            AgentEvent::ContextCompactionFinished {
+                before_tokens,
+                after_tokens,
+                degraded,
+                reason,
+                ..
+            } => {
+                let suffix = if degraded {
+                    format!("（已降级：{}）", reason.as_deref().unwrap_or("确定性回退"))
+                } else {
+                    String::new()
+                };
+                self.items.push(ChatItem::Notice {
+                    text: format!(
+                        "历史上下文压缩完成：{before_tokens} → {after_tokens} token{suffix}"
+                    ),
+                });
+            }
+            AgentEvent::ToolOutputSpilled {
+                output_id,
+                tool,
+                bytes,
+                ..
+            } => {
+                self.items.push(ChatItem::Notice {
+                    text: format!("工具 {tool} 输出已落盘：{output_id}（{bytes} 字节）"),
+                });
+            }
             AgentEvent::Error { message } => {
                 self.seal_live_assistant();
                 self.items.push(ChatItem::Error { text: message });

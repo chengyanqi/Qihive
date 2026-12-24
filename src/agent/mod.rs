@@ -13,6 +13,7 @@ use futures_util::StreamExt;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
+use crate::context::ContextEngine;
 use crate::event::{usage_event, AgentEvent, AgentOutcome, EventSink, FinishReason};
 use crate::provider::{
     ChatMessage, ChatRequest, Provider, ProviderStream, StreamEvent, ToolCall, Usage,
@@ -133,6 +134,8 @@ pub struct SingleAgent {
     total_output_tokens: u64,
     approval_counter: u64,
     audit: Option<Arc<AuditLogger>>,
+    /// 上下文引擎（M2.1；legacy/未注入时不启用投影、压缩与落盘）
+    context_engine: Option<Arc<ContextEngine>>,
 }
 
 #[derive(Default)]
@@ -175,12 +178,19 @@ impl SingleAgent {
             total_output_tokens: 0,
             approval_counter: 0,
             audit: None,
+            context_engine: None,
         }
     }
 
     /// 注入审计日志写入器（M2.0）
     pub fn with_audit(mut self, audit: Arc<AuditLogger>) -> Self {
         self.audit = Some(audit);
+        self
+    }
+
+    /// 注入上下文引擎（M2.1）
+    pub fn with_context_engine(mut self, engine: Arc<ContextEngine>) -> Self {
+        self.context_engine = Some(engine);
         self
     }
 
@@ -204,14 +214,150 @@ impl SingleAgent {
             >= self.config.max_token_budget
     }
 
-    fn build_request(&self) -> ChatRequest {
+    fn build_request_with_messages(&self, messages: Vec<ChatMessage>) -> ChatRequest {
         ChatRequest {
             system: self.config.system_prompt.clone(),
-            messages: self.history.clone(),
+            messages,
             tools: self.tools.definitions(),
             max_output_tokens: self.config.max_output_tokens,
             tool_choice: None,
         }
+    }
+
+    async fn project_request_messages(
+        &mut self,
+        cancel: &CancellationToken,
+        sink: &dyn EventSink,
+    ) -> Result<(Vec<ChatMessage>, u64), String> {
+        let Some(engine) = self.context_engine.clone() else {
+            return Ok((self.history.clone(), 0));
+        };
+        if let Some(session) = &self.session {
+            engine.set_session_id(session.id().to_string());
+            if engine.latest_checkpoint().is_none() {
+                if let Some(checkpoint) = session.latest_checkpoint() {
+                    engine.restore_checkpoint(Some(checkpoint.clone()), self.history.len());
+                }
+            }
+        }
+        let tools = self.tools.definitions();
+        let outcome = engine
+            .project_for_request(
+                &self.history,
+                &self.config.system_prompt,
+                &tools,
+                self.config.max_output_tokens,
+                self.budget_exhausted(),
+                cancel,
+                sink,
+            )
+            .await;
+        for checkpoint in &outcome.checkpoints {
+            if let Some(session) = &mut self.session {
+                if let Err(err) = session.append_compaction(checkpoint) {
+                    sink.emit(AgentEvent::Error {
+                        message: format!("写入压缩检查点事件失败：{err}"),
+                    });
+                }
+            }
+        }
+        if let Some(overflow) = outcome.overflow {
+            return Err(overflow.message);
+        }
+        Ok((outcome.messages, outcome.estimated_tokens))
+    }
+
+    fn spill_store(&self) -> Option<Arc<crate::context::OutputSpillStore>> {
+        self.context_engine
+            .as_ref()
+            .and_then(|engine| engine.spill_store().cloned())
+    }
+
+    /// 大工具输出落盘并替换为预览信封（短输出保持原格式）
+    fn maybe_spill_tool_output(
+        &self,
+        call: &ToolCall,
+        mut output: ToolOutput,
+        before_count: usize,
+        sink: &dyn EventSink,
+    ) -> ToolOutput {
+        let Some(store) = self.spill_store() else {
+            return output;
+        };
+        let Some(engine) = &self.context_engine else {
+            return output;
+        };
+        let task_id = engine.task_id().map(str::to_string);
+        let all_records = store.records();
+        let new_records: Vec<_> = if all_records.len() > before_count {
+            all_records
+                .iter()
+                .skip(before_count)
+                .cloned()
+                .collect::<Vec<_>>()
+        } else {
+            all_records
+                .iter()
+                .filter(|record| record.call_id.as_deref() == Some(call.id.as_str()))
+                .cloned()
+                .collect()
+        };
+        if !new_records.is_empty() {
+            let mut envelopes = Vec::new();
+            for record in &new_records {
+                store.annotate_record(
+                    &record.output_id,
+                    &call.name,
+                    task_id.as_deref(),
+                    Some(&call.id),
+                );
+                let updated = store
+                    .get_record(&record.output_id)
+                    .unwrap_or_else(|| record.clone());
+                envelopes.push(crate::context::OutputSpillStore::envelope(
+                    &updated, &call.name,
+                ));
+                sink.emit(AgentEvent::ToolOutputSpilled {
+                    task_id: task_id.clone(),
+                    output_id: updated.output_id.clone(),
+                    tool: call.name.clone(),
+                    bytes: updated.bytes,
+                    preview_chars: store.config().preview_chars,
+                });
+            }
+            output.content = envelopes.join("\n\n");
+            return output;
+        }
+        let threshold = store.config().threshold_bytes;
+        if threshold == 0 || output.content.len() <= threshold {
+            return output;
+        }
+        match store.spill_text_with_meta(
+            "stdout",
+            &output.content,
+            &call.name,
+            task_id.as_deref(),
+            Some(&call.id),
+        ) {
+            Ok(Some(record)) => {
+                output.content = crate::context::OutputSpillStore::envelope(&record, &call.name);
+                sink.emit(AgentEvent::ToolOutputSpilled {
+                    task_id,
+                    output_id: record.output_id,
+                    tool: call.name.clone(),
+                    bytes: record.bytes,
+                    preview_chars: store.config().preview_chars,
+                });
+            }
+            Ok(None) => {}
+            Err(err) => {
+                sink.emit(AgentEvent::Error {
+                    message: format!("工具输出落盘失败，已回退截断输出：{err}"),
+                });
+                output.content = crate::util::truncate_chars(&output.content, 16_000);
+            }
+        }
+        output
     }
 
     fn push_message(&mut self, message: ChatMessage) -> Result<(), String> {
@@ -311,7 +457,11 @@ impl SingleAgent {
             }
             stats.turns += 1;
             sink.emit(AgentEvent::TurnStarted { turn: stats.turns });
-            let stream = self.provider.stream_chat(self.build_request());
+            let (request_messages, estimated_input_tokens) =
+                self.project_request_messages(cancel, sink).await?;
+            let stream = self
+                .provider
+                .stream_chat(self.build_request_with_messages(request_messages));
             let TurnResult {
                 text,
                 calls,
@@ -324,6 +474,11 @@ impl SingleAgent {
             }
             if let Some(error) = error {
                 return Err(error);
+            }
+            if let (Some(engine), Some(actual_usage)) = (&self.context_engine, &usage) {
+                if estimated_input_tokens > 0 {
+                    let _ = engine.calibrate(estimated_input_tokens, *actual_usage);
+                }
             }
             self.apply_usage(usage.unwrap_or_default(), sink)?;
             let assistant = ChatMessage::assistant(text.clone(), calls.clone());
@@ -370,7 +525,12 @@ impl SingleAgent {
                 )?;
                 return Ok(true);
             }
+            let before_count = self
+                .spill_store()
+                .map(|store| store.records().len())
+                .unwrap_or(0);
             let output = self.run_tool_call(&call, cancel, sink).await;
+            let output = self.maybe_spill_tool_output(&call, output, before_count, sink);
             self.push_tool_result(&call, output, sink)?;
             if cancel.is_cancelled() {
                 self.skip_remaining_calls(
@@ -430,6 +590,9 @@ impl SingleAgent {
         let mut ctx = ToolContext::new(self.config.root.clone(), cancel.clone());
         if let Some(audit) = &self.audit {
             ctx = ctx.with_audit(audit.clone());
+        }
+        if let Some(spill) = self.spill_store() {
+            ctx = ctx.with_spill(spill);
         }
         self.tools.execute(&call.name, &call.arguments, &ctx).await
     }

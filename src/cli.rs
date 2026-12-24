@@ -87,6 +87,34 @@ pub struct Cli {
     #[arg(long, value_name = "SECS")]
     pub heartbeat_interval_secs: Option<u64>,
 
+    /// 上下文模式：managed（默认，启用预算/摘要压缩/输出落盘）或 legacy（与 M1 行为一致）
+    #[arg(long, value_enum, value_name = "MODE")]
+    pub context_mode: Option<crate::context::ContextMode>,
+
+    /// 覆盖模型上下文窗口（token）
+    #[arg(long, value_name = "TOKENS")]
+    pub context_window: Option<u64>,
+
+    /// 上下文压缩触发比例（0～1，默认 0.80）
+    #[arg(long, value_name = "RATIO")]
+    pub compact_trigger_ratio: Option<f64>,
+
+    /// 压缩时保留最近对话轮数（默认 6）
+    #[arg(long, value_name = "N")]
+    pub keep_recent_turns: Option<usize>,
+
+    /// 工具输出落盘阈值（字节，0 禁用落盘；默认 8192）
+    #[arg(long, value_name = "BYTES")]
+    pub tool_output_spill_bytes: Option<usize>,
+
+    /// 上下文摘要模型（默认复用 Worker 模型）
+    #[arg(long, value_name = "MODEL")]
+    pub summarizer_model: Option<String>,
+
+    /// 禁用历史自动摘要压缩（仍保留输出落盘与投影裁剪）
+    #[arg(long)]
+    pub no_context_compaction: bool,
+
     /// 列出已保存的会话后退出
     #[arg(long)]
     pub list_sessions: bool,
@@ -238,6 +266,34 @@ pub struct RunArgs {
     #[arg(long, value_name = "SECS")]
     pub heartbeat_interval_secs: Option<u64>,
 
+    /// 上下文模式：managed（默认，启用预算/摘要压缩/输出落盘）或 legacy（与 M1 行为一致）
+    #[arg(long, value_enum, value_name = "MODE")]
+    pub context_mode: Option<crate::context::ContextMode>,
+
+    /// 覆盖模型上下文窗口（token）
+    #[arg(long, value_name = "TOKENS")]
+    pub context_window: Option<u64>,
+
+    /// 上下文压缩触发比例（0～1，默认 0.80）
+    #[arg(long, value_name = "RATIO")]
+    pub compact_trigger_ratio: Option<f64>,
+
+    /// 压缩时保留最近对话轮数（默认 6）
+    #[arg(long, value_name = "N")]
+    pub keep_recent_turns: Option<usize>,
+
+    /// 工具输出落盘阈值（字节，0 禁用落盘；默认 8192）
+    #[arg(long, value_name = "BYTES")]
+    pub tool_output_spill_bytes: Option<usize>,
+
+    /// 上下文摘要模型（默认复用 Worker 模型）
+    #[arg(long, value_name = "MODEL")]
+    pub summarizer_model: Option<String>,
+
+    /// 禁用历史自动摘要压缩（仍保留输出落盘与投影裁剪）
+    #[arg(long)]
+    pub no_context_compaction: bool,
+
     /// 保留全部任务 worktree（默认成功后清理，失败/取消任务保留）
     #[arg(long)]
     pub keep_worktrees: bool,
@@ -350,6 +406,34 @@ pub struct ResumeArgs {
     #[arg(long, value_name = "SECS")]
     pub heartbeat_interval_secs: Option<u64>,
 
+    /// 上下文模式：managed（默认，启用预算/摘要压缩/输出落盘）或 legacy（与 M1 行为一致）
+    #[arg(long, value_enum, value_name = "MODE")]
+    pub context_mode: Option<crate::context::ContextMode>,
+
+    /// 覆盖模型上下文窗口（token）
+    #[arg(long, value_name = "TOKENS")]
+    pub context_window: Option<u64>,
+
+    /// 上下文压缩触发比例（0～1，默认 0.80）
+    #[arg(long, value_name = "RATIO")]
+    pub compact_trigger_ratio: Option<f64>,
+
+    /// 压缩时保留最近对话轮数（默认 6）
+    #[arg(long, value_name = "N")]
+    pub keep_recent_turns: Option<usize>,
+
+    /// 工具输出落盘阈值（字节，0 禁用落盘；默认 8192）
+    #[arg(long, value_name = "BYTES")]
+    pub tool_output_spill_bytes: Option<usize>,
+
+    /// 上下文摘要模型（默认复用 Worker 模型）
+    #[arg(long, value_name = "MODEL")]
+    pub summarizer_model: Option<String>,
+
+    /// 禁用历史自动摘要压缩（仍保留输出落盘与投影裁剪）
+    #[arg(long)]
+    pub no_context_compaction: bool,
+
     /// 成功后也保留全部 worktree
     #[arg(long)]
     pub keep_worktrees: bool,
@@ -390,6 +474,13 @@ impl ResumeArgs {
             events_fsync: args.events_fsync,
             cancel_grace_ms: args.cancel_grace_ms,
             heartbeat_interval_secs: args.heartbeat_interval_secs,
+            context_mode: args.context_mode,
+            context_window: args.context_window,
+            compact_trigger_ratio: args.compact_trigger_ratio,
+            keep_recent_turns: args.keep_recent_turns,
+            tool_output_spill_bytes: args.tool_output_spill_bytes,
+            summarizer_model: args.summarizer_model.clone(),
+            no_context_compaction: args.no_context_compaction,
             keep_worktrees: args.keep_worktrees,
             merge_strategy: args.merge_strategy,
             print: args.print,

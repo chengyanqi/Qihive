@@ -130,7 +130,11 @@ async fn generate_plan(
         &config.base_url,
         &api_key,
         &config.planner_model,
-        config.provider_runtime_options(),
+        config.provider_runtime_options().with_prompt_cache(
+            config
+                .model_profile(&config.planner_model)
+                .supports_prompt_cache,
+        ),
     );
     let input_options = PlanInputOptions {
         agents: args.agents,

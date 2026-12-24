@@ -231,35 +231,120 @@ impl WorkerEventSink {
 
 impl EventSink for WorkerEventSink {
     fn emit(&self, event: AgentEvent) {
-        if let (
-            Some(hook),
-            AgentEvent::Usage {
-                input_tokens,
-                output_tokens,
-                ..
-            },
-        ) = (&self.budget, &event)
-        {
-            let accounting = hook.ledger.record_usage(
-                &BudgetScope::Worker(self.task_id.clone()),
-                *input_tokens,
-                *output_tokens,
-            );
-            for budget_event in accounting_events(&accounting) {
-                let _ = self.bus.emit_best_effort(budget_event);
-            }
-            if accounting.run_exhausted {
-                hook.run_cancel.cancel();
-            } else if accounting.task_exhausted {
-                hook.task_cancel.cancel();
+        if let Some(hook) = &self.budget {
+            let usage = match &event {
+                AgentEvent::Usage {
+                    input_tokens,
+                    output_tokens,
+                    ..
+                } => Some((
+                    BudgetScope::Worker(self.task_id.clone()),
+                    *input_tokens,
+                    *output_tokens,
+                )),
+                AgentEvent::ContextCompactionFinished {
+                    input_tokens,
+                    output_tokens,
+                    tokens_used,
+                    ..
+                } => {
+                    let input = if *input_tokens == 0 && *output_tokens == 0 {
+                        *tokens_used
+                    } else {
+                        *input_tokens
+                    };
+                    Some((
+                        BudgetScope::Compaction {
+                            task_id: Some(self.task_id.clone()),
+                        },
+                        input,
+                        *output_tokens,
+                    ))
+                }
+                _ => None,
+            };
+            if let Some((scope, input_tokens, output_tokens)) = usage {
+                let accounting = hook
+                    .ledger
+                    .record_usage(&scope, input_tokens, output_tokens);
+                for budget_event in accounting_events(&accounting) {
+                    let _ = self.bus.emit_best_effort(budget_event);
+                }
+                if accounting.run_exhausted {
+                    hook.run_cancel.cancel();
+                } else if accounting.task_exhausted {
+                    hook.task_cancel.cancel();
+                }
             }
         }
-        let _ = self.bus.emit_best_effort(ClusterEvent::Agent {
-            task_id: self.task_id.clone(),
-            worker_id: self.worker_id.clone(),
-            attempt: self.attempt,
-            event,
-        });
+        let task_id = self.task_id.clone();
+        match event {
+            AgentEvent::ContextCompactionStarted {
+                trigger_ratio,
+                before_tokens,
+                available_window,
+                ..
+            } => {
+                let _ = self
+                    .bus
+                    .emit_best_effort(ClusterEvent::ContextCompactionStarted {
+                        task_id,
+                        trigger_ratio,
+                        before_tokens,
+                        available_window,
+                    });
+            }
+            AgentEvent::ContextCompactionFinished {
+                checkpoint_id,
+                strategy,
+                before_tokens,
+                after_tokens,
+                summarized_messages,
+                degraded,
+                reason,
+                tokens_used,
+                duration_ms,
+                ..
+            } => {
+                let _ = self
+                    .bus
+                    .emit_best_effort(ClusterEvent::ContextCompactionFinished {
+                        task_id,
+                        checkpoint_id,
+                        strategy,
+                        before_tokens,
+                        after_tokens,
+                        summarized_messages,
+                        degraded,
+                        reason,
+                        tokens_used,
+                        duration_ms,
+                    });
+            }
+            AgentEvent::ToolOutputSpilled {
+                output_id,
+                tool,
+                bytes,
+                preview_chars,
+                ..
+            } => {
+                let _ = self.bus.emit_best_effort(ClusterEvent::ToolOutputSpilled {
+                    task_id,
+                    output_id,
+                    tool,
+                    bytes,
+                    preview_chars,
+                });
+            }
+            other => {
+                let _ = self.bus.emit_best_effort(ClusterEvent::Agent {
+                    task_id,
+                    worker_id: self.worker_id.clone(),
+                    attempt: self.attempt,
+                    event: other,
+                });
+            }
+        }
     }
 }
 

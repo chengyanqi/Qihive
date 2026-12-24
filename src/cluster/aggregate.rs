@@ -129,13 +129,14 @@ fn render_overview(run: &RunMeta, summary: &RunSummary) -> String {
         run.agents
     ));
     text.push_str(&format!(
-        "- **耗时 / 用量**：{} ms，{} 轮模型调用，{} tokens（Planner {} / Worker {} / Verifier {}）\n",
+        "- **耗时 / 用量**：{} ms，{} 轮模型调用，{} tokens（Planner {} / Worker {} / Verifier {} / Compaction {}）\n",
         summary.duration_ms,
         summary.total_turns,
         summary.total_tokens,
         summary.role_usage.planner_tokens,
         summary.role_usage.worker_tokens,
-        summary.role_usage.verifier_tokens
+        summary.role_usage.verifier_tokens,
+        summary.role_usage.compaction_tokens
     ));
     text.push_str("- **阶段说明**：M1.5 支持角色模型分离（`--planner-model` / `--verifier-model`）、`--merge-strategy integration` 集成分支合并、`qihive diff` 与 `--plan-review`；独立 Verifier（静态检查 + 命令校验 + 只读 LLM 审查 / Composite）失败时在同一 worktree/分支/会话携带反馈自动返工，校验结果完整写入 `tasks/<id>/verifications/` 与 `summary.json`。无可用校验能力时会明确标记 `degraded`。\n\n");
     text

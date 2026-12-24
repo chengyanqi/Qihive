@@ -93,6 +93,30 @@ impl EventSink for PrintSink {
                     eprintln!("[结束] {}", outcome.reason.label_zh());
                 }
             }
+            AgentEvent::ContextCompactionStarted { before_tokens, .. } => {
+                self.ensure_newline();
+                eprintln!("[上下文] 开始压缩历史（当前约 {before_tokens} token）");
+            }
+            AgentEvent::ContextCompactionFinished {
+                degraded, reason, ..
+            } => {
+                self.ensure_newline();
+                let suffix = if degraded {
+                    format!("（降级：{}）", reason.as_deref().unwrap_or("确定性回退"))
+                } else {
+                    String::new()
+                };
+                eprintln!("[上下文] 历史压缩完成{suffix}");
+            }
+            AgentEvent::ToolOutputSpilled {
+                output_id,
+                tool,
+                bytes,
+                ..
+            } => {
+                self.ensure_newline();
+                eprintln!("[工具] {tool} 输出已落盘：{output_id}（{bytes} 字节）");
+            }
             AgentEvent::UserMessage { .. }
             | AgentEvent::TurnStarted { .. }
             | AgentEvent::ApprovalRequested { .. }
